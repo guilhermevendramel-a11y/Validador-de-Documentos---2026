@@ -24,11 +24,11 @@ const validators = [
     fields: [
       { type: "text", name: "competencia", label: "Competencia", placeholder: "MM/AAAA", required: true },
     ],
-    files: [{ name: "file", label: "Arquivo do cartao ponto", required: true }],
+    files: [{ name: "file", label: "Arquivo do cartao ponto", required: true, multiple: true }],
   },
   {
     id: "fgts",
-    title: "Validador de FGTS Digital",
+    title: "FGTS Digital",
     action: "/validar_fgts",
     fields: [
       { type: "text", name: "competencia", label: "Competencia", placeholder: "MM/AAAA" },
@@ -67,7 +67,18 @@ const validators = [
       },
     ],
     files: [
-      { name: "relatorio_fgts", label: "Relatorio de trabalhadores (PDF)", required: true },
+      {
+        name: "fgts_digital",
+        label: "FGTS Digital completo (PDF)",
+        accept: ".pdf",
+        hint: "Recomendado: identifica automaticamente as cinco relações dentro do mesmo arquivo.",
+      },
+      {
+        name: "relatorio_fgts",
+        label: "Relação de Trabalhadores (PDF)",
+        accept: ".pdf",
+        hint: "Use esta opção quando o fornecedor enviar somente o relatório separado.",
+      },
       { name: "guia_fgts", label: "Guia + comprovante (PDF)", required: true },
     ],
   },
@@ -77,8 +88,22 @@ const validators = [
     action: "/validar_inss",
     fields: [{ type: "text", name: "competencia", label: "Competencia esperada", placeholder: "MM/AAAA", required: true }],
     files: [
-      { name: "guia_inss", label: "Guia + comprovante de pagamento", required: true },
-      { name: "dctfweb", label: "Relatorios da DCTFWeb", required: true },
+      {
+        name: "guia_inss",
+        label: "Guias + comprovantes de pagamento",
+        required: true,
+        multiple: true,
+        accept: ".pdf",
+        hint: "Pode ser um PDF único com várias guias/comprovantes ou vários PDFs. O sistema soma as guias e vincula cada comprovante pelo número.",
+      },
+      {
+        name: "dctfweb",
+        label: "Recibo e relatórios da DCTFWeb",
+        required: true,
+        multiple: true,
+        accept: ".pdf",
+        hint: "Envie o PDF completo. O total do Recibo de Entrega será usado como referência.",
+      },
     ],
   },
   {
@@ -201,6 +226,30 @@ function detectCompetencia(files) {
   return "";
 }
 
+function cartaoNomeArquivo(file) {
+  let base = String(file?.name || "").replace(/\.[^.]+$/, "");
+  base = base.replace(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_/i, "");
+  base = base.replace(/^[0-9a-f-]{20,}_/i, "");
+  base = base.replace(/\s*[\[(]\s*\d+\s*[\])]\s*$/, "");
+  base = base.replace(/[_-]+/g, " ");
+  base = base.replace(/\b(cartao|ponto|folha|documento|arquivo|digitalizado|scan|frente|verso|competencia)\b/gi, " ");
+  base = base.replace(/\s+/g, " ").trim();
+  const tokens = normalizeText(base).split(" ").filter(Boolean);
+  if (tokens.length < 2 || tokens.length > 6) return "";
+  const genericos = new Set(["CARTAO", "PONTO", "FOLHA", "DOCUMENTO", "ARQUIVO", "SCAN", "FRENTE", "VERSO"]);
+  if (tokens.some((token) => genericos.has(token)) || tokens.some((token) => /\d/.test(token))) return "";
+  return base;
+}
+
+function cartaoNomesParecidos(nomeInformado, nomeArquivo) {
+  const esperado = new Set(normalizeText(nomeInformado).split(/\s+/).filter(Boolean));
+  const encontrado = new Set(normalizeText(nomeArquivo).split(/\s+/).filter(Boolean));
+  if (!esperado.size || !encontrado.size) return true;
+  const uniao = new Set([...esperado, ...encontrado]);
+  const intersecao = [...esperado].filter((token) => encontrado.has(token)).length;
+  return intersecao / Math.max(1, uniao.size) >= 0.7;
+}
+
 function emptyPackageGroups() {
   return {
     cartao_ponto: [],
@@ -241,8 +290,8 @@ function classifyPackageFiles(files) {
       continue;
     }
 
-    if (path.includes("CARTAO PONTO")) {
-      uploads.cartao.file = [file];
+    if (path.includes("CARTAO PONTO") || path.includes("CARTOES PONTO")) {
+      uploads.cartao.file.push(file);
       grupos.cartao_ponto.push(file);
     } else if (path.includes("FOLHA DE PAGAMENTO")) {
       uploads.folha.file = [file];
@@ -256,7 +305,17 @@ function classifyPackageFiles(files) {
       else uploads.inss.guia_inss = [file];
       grupos.inss.push(file);
     } else if (path.includes("FGTS")) {
-      if (name.includes("DIGITAL")) uploads.fgts.relatorio_fgts = [file];
+      const pareceRelatorioCompleto = [
+        "DIGITAL",
+        "RELACAO",
+        "TRABALHADOR",
+        "CATEGORIA",
+        "ESTABELECIMENTO",
+        "TIPOS DE VALOR",
+        "TOMADOR",
+      ].some((marcador) => path.includes(marcador) || name.includes(marcador));
+
+      if (pareceRelatorioCompleto) uploads.fgts.relatorio_fgts = [file];
       else uploads.fgts.guia_fgts = [file];
       grupos.fgts.push(file);
     } else if (path.includes("CERTID") || name.includes("CND") || name.includes("CNDT") || name.includes("CRF")) {
@@ -347,6 +406,11 @@ function attachPackageFiles(files) {
 function FgtsResult({ result }) {
   const documentos = result?.documentos || {};
   const colaboradores = result?.colaboradores || result?.trabalhadores || [];
+  const [colaboradoresAbertos, setColaboradoresAbertos] = useState(colaboradores.length > 0 && colaboradores.length <= 10);
+  const [previewMessage, setPreviewMessage] = useState("");
+  useEffect(() => {
+    setColaboradoresAbertos(colaboradores.length > 0 && colaboradores.length <= 10);
+  }, [colaboradores.length]);
   const documentosOrdenados = [
     "Relação de Trabalhadores",
     "Relação de Categorias",
@@ -354,6 +418,34 @@ function FgtsResult({ result }) {
     "Relação de Tipos de Valor",
     "Relação de Tomadores de Serviço",
   ];
+
+  function abrirPaginaPdf(pagina) {
+    const idsPdf = ["fgts-fgts_digital", "fgts-relatorio_fgts"];
+    const arquivo = idsPdf
+      .map((id) => document.getElementById(id))
+      .find((input) => input?.files?.length)?.files?.[0];
+
+    if (!arquivo) {
+      setPreviewMessage("O PDF usado na validação não está mais disponível nesta tela.");
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(arquivo);
+    const previewWindow = window.open(
+      `${objectUrl}#page=${pagina}&zoom=page-width`,
+      "_blank",
+      "noopener,noreferrer"
+    );
+
+    if (!previewWindow) {
+      URL.revokeObjectURL(objectUrl);
+      setPreviewMessage("O navegador bloqueou a nova aba. Permita pop-ups para visualizar a página.");
+      return;
+    }
+
+    setPreviewMessage("");
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 120000);
+  }
 
   const valorFgts = result.valor_fgts_digital ?? result.valor_a_pagar;
 
@@ -383,61 +475,105 @@ function FgtsResult({ result }) {
         <div><strong>Data Pagamento:</strong> {result.data_pagamento || "-"}</div>
       </div>
 
-      <h3 className="fgts-section-title">Documentos FGTS</h3>
-      <table className="tabela-fgts">
-        <thead>
-          <tr>
-            <th>Documento</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {documentosOrdenados.map((documento) => (
-            <tr key={documento}>
-              <td>{documento}</td>
-              <td className="status-center">
-                <span className={documentos[documento] ? "cell-ok" : "cell-fail"}>
-                  {documentos[documento] ? "OK" : "Pendente"}
-                </span>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <h3 className="fgts-section-title">Verificação das relações</h3>
+      <div className="fgts-check-grid">
+        {documentosOrdenados.map((documento) => {
+          const detalhe = result?.documentos_detalhes?.[documento];
+          const encontrado = detalhe?.encontrado ?? Boolean(documentos[documento]);
+          const paginas = detalhe?.paginas || [];
+          const localizacao = paginas.length
+            ? paginas.map((pagina) => `Página ${pagina}`).join(", ")
+            : "Não localizado no PDF";
 
-      <h3 className="fgts-section-title">Colaboradores</h3>
-      <table className="tabela-fgts">
-        <thead>
-          <tr>
-            <th>Nome</th>
-            <th>Tomador</th>
-          </tr>
-        </thead>
-        <tbody>
-          {colaboradores.length ? colaboradores.map((colaborador, index) => (
-            <tr key={`${colaborador.nome || "colaborador"}-${index}`}>
-              <td>{colaborador.nome || "-"}</td>
-              <td>{colaborador.tomador || result.tomador_informado || "-"}</td>
-            </tr>
-          )) : (
-            <tr>
-              <td colSpan={2}>Nenhum colaborador encontrado.</td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+          return (
+            <article className={`fgts-check ${encontrado ? "is-ok" : "is-pending"}`} key={documento}>
+              <div className="fgts-check-topline">
+                <span className="fgts-check-dot" aria-hidden="true" />
+                <span className="fgts-check-status">{encontrado ? "Identificado" : "Pendente"}</span>
+              </div>
+              <strong>{documento}</strong>
+              <span className="fgts-check-location">{localizacao}</span>
+              {paginas.length > 0 && (
+                <div className="fgts-page-actions" aria-label={`Visualizar páginas de ${documento}`}>
+                  {paginas.map((pagina) => (
+                    <button
+                      className="fgts-page-btn"
+                      type="button"
+                      key={`${documento}-${pagina}`}
+                      onClick={() => abrirPaginaPdf(pagina)}
+                      title={`Abrir página ${pagina} do PDF`}
+                    >
+                      Visualizar página {pagina}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+      {previewMessage && <p className="fgts-preview-hint" role="status">{previewMessage}</p>}
+      {result?.documento_origem?.paginas > 0 && (
+        <p className="muted fgts-source-note">
+          Leitura do PDF: {result.documento_origem.paginas} página(s), método {result.documento_origem.metodo || "automático"}.
+        </p>
+      )}
+
+      <div className="fgts-section-heading">
+        <h3 className="fgts-section-title">Colaboradores <span>{colaboradores.length}</span></h3>
+        <button
+          className="fgts-collapse-btn"
+          type="button"
+          aria-expanded={colaboradoresAbertos}
+          onClick={() => setColaboradoresAbertos((aberto) => !aberto)}
+        >
+          {colaboradoresAbertos ? "Minimizar lista" : "Maximizar lista"}
+        </button>
+      </div>
+      {colaboradoresAbertos ? (
+        <div className="table-wrap">
+          <table className="tabela-fgts">
+            <thead>
+              <tr>
+                <th>Nome</th>
+                <th>Tomador</th>
+              </tr>
+            </thead>
+            <tbody>
+              {colaboradores.length ? colaboradores.map((colaborador, index) => (
+                <tr key={`${colaborador.nome || "colaborador"}-${index}`}>
+                  <td>{colaborador.nome || "-"}</td>
+                  <td>{colaborador.tomador || result.tomador_informado || "-"}</td>
+                </tr>
+              )) : (
+                <tr>
+                  <td colSpan={2}>Nenhum colaborador encontrado.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="fgts-collapsed-note">
+          Lista minimizada para facilitar a leitura. Use “Maximizar lista” para visualizar os nomes extraídos.
+        </div>
+      )}
     </>
   );
 }
 
 function InssResult({ result }) {
+  const consolidacao = result?.consolidacao || {};
+  const guias = Array.isArray(result?.guias) ? result.guias : [];
   const validacoes = Array.isArray(result.validacoes) ? result.validacoes : [
-    { item: "Valor Guia vs DCTF", ok: result.valor_ok },
-    { item: "Valor Guia vs Comprovante", ok: result.comprovante_ok },
+    { item: "Total das Guias vs Recibo DCTFWeb", ok: result.valor_ok },
+    { item: "Total dos Comprovantes vs Total das Guias", ok: result.comprovante_ok },
     { item: "Empresa", ok: result.empresa_ok },
     { item: "Competência Guia", ok: result.competencia_guia_ok },
     { item: "Competência DCTF", ok: result.competencia_dctf_ok },
-    { item: "Estrutura DCTF", ok: result.estrutura_dctf_ok },
+    { item: "Recibo de Entrega DCTFWeb", ok: result.recibo_dctf_ok },
+    { item: "Declaração Completa DCTFWeb", ok: result.declaracao_completa_ok },
+    { item: "Relatório de Débitos DCTFWeb", ok: result.relatorio_debitos_ok },
     { item: "Relatório de Créditos DCTFWeb", ok: result.relatorio_creditos_ok },
     { item: "Pagamento Identificado", ok: result.pagamento_identificado },
   ];
@@ -449,17 +585,64 @@ function InssResult({ result }) {
 
   return (
     <>
-      <div className="inss-resumo">
-        <div><strong>Status:</strong> {result.status || "-"}</div>
-        <div><strong>Mensagem:</strong> {result.mensagem || "-"}</div>
-        <div><strong>Empresa:</strong> {result.empresa || "-"}</div>
-        <div><strong>Competencia:</strong> {result.competencia || "-"}</div>
-        <div><strong>Valor INSS:</strong> <Money value={result.valor_inss ?? result.valor_guia} /></div>
-        <div><strong>Valor Guia:</strong> <Money value={result.valor_guia} /></div>
-        <div><strong>Valor Comprovante:</strong> <Money value={result.valor_comprovante} /></div>
-        <div><strong>Valor DCTF:</strong> <Money value={result.valor_dctf} /></div>
-        <div><strong>Data Pagamento:</strong> {result.data_pagamento || "-"}</div>
+      <div className="inss-resumo inss-resumo-topo">
+        <div>
+          <span className="muted">STATUS</span>
+          <strong className={`inss-status inss-status-${String(result.status || "").toLowerCase()}`}>
+            {result.status || "-"}
+          </strong>
+        </div>
+        <div><span className="muted">EMPRESA</span><strong>{result.empresa || "-"}</strong></div>
+        <div><span className="muted">COMPETÊNCIA</span><strong>{result.competencia || "-"}</strong></div>
+        <div><span className="muted">PAGAMENTO</span><strong>{result.data_pagamento || "-"}</strong></div>
       </div>
+
+      <div className="inss-total-grid">
+        <div className={`inss-total-card ${consolidacao.bate_com_recibo ? "is-ok" : "is-fail"}`}>
+          <span>Total das guias</span>
+          <strong><Money prefix="R$ " value={consolidacao.total_guias ?? result.valor_guia} /></strong>
+          <small>{consolidacao.qtd_guias || 0} guia(s) identificada(s)</small>
+        </div>
+        <div className={`inss-total-card ${consolidacao.bate_com_guias ? "is-ok" : "is-fail"}`}>
+          <span>Total dos comprovantes</span>
+          <strong><Money prefix="R$ " value={consolidacao.total_comprovantes ?? result.valor_comprovante} /></strong>
+          <small>{consolidacao.qtd_comprovantes || 0} comprovante(s) vinculado(s)</small>
+        </div>
+        <div className={`inss-total-card ${consolidacao.bate_com_recibo ? "is-ok" : "is-fail"}`}>
+          <span>Total do recibo DCTFWeb</span>
+          <strong><Money prefix="R$ " value={consolidacao.total_recibo_dctf ?? result.valor_dctf} /></strong>
+          <small>Diferença: <Money prefix="R$ " value={consolidacao.diferenca_guias_recibo} /></small>
+        </div>
+      </div>
+
+      <div className="inss-result-message">{result.mensagem || "-"}</div>
+
+      {guias.length > 0 && (
+        <div className="table-wrap inss-guias-wrap">
+          <table className="tabela-inss inss-guias-table">
+            <thead>
+              <tr>
+                <th>Guia</th>
+                <th>Comprovante</th>
+                <th>Número do documento</th>
+                <th>Valor</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {guias.map((guia, index) => (
+                <tr key={`${guia.numero_documento || "guia"}-${index}`}>
+                  <td>Página {guia.pagina_guia || "-"}</td>
+                  <td>{guia.pagina_comprovante ? `Página ${guia.pagina_comprovante}` : "Não localizado"}</td>
+                  <td className="muted">{guia.numero_documento || "-"}</td>
+                  <td><Money prefix="R$ " value={guia.valor_guia} /></td>
+                  <td><span className={guia.valor_ok ? "cell-ok" : "cell-fail"}>{guia.valor_ok ? "OK" : "Divergente"}</span></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <table className="tabela-inss">
         <thead>
@@ -853,22 +1036,27 @@ function StatusCell({ ok, failLabel = "Pendente", label = "OK" }) {
 function assinaturaLabel(colaborador) {
   if (!colaborador?.assinatura) return "Pendente";
   const tipo = String(colaborador.assinatura_tipo || "").toLowerCase();
-  if (tipo.includes("digital")) return "Digital";
-  if (tipo.includes("manual") || tipo.includes("rubrica")) return "Manual";
-  return "Manual";
+  if (tipo.includes("digital")) return colaborador.foto_facial ? "Digital" : "Digital (sem foto)";
+  if (tipo.includes("manual") || tipo.includes("rubrica")) return "Manual/Rubrica";
+  return "Manual/Rubrica";
 }
 
 function CartaoPontoTable({ result, colaboradores = [] }) {
   const lista = Array.isArray(colaboradores) ? colaboradores : [];
-  const resumo = result?.assinaturas || {};
-  const avisosGlobais = Array.isArray(result?.avisos_globais) ? result.avisos_globais : [];
 
   const pendencias = lista.flatMap((colaborador) => {
     const nome = colaborador.nome || "Colaborador sem nome";
     const itens = [];
 
     if (!colaborador.assinatura) itens.push(`${nome}: assinatura ausente`);
-    if (!colaborador.marcacoes) itens.push(`${nome}: marcações incompletas`);
+    if (colaborador.assinatura_digital && !colaborador.foto_facial) {
+      itens.push(`${nome}: assinatura digital sem foto facial identificada`);
+    }
+    if (colaborador.marcacoes_status === "REVISAR") {
+      itens.push(`${nome}: marcações identificadas, mas precisam de revisão`);
+    } else if (!colaborador.marcacoes) {
+      itens.push(`${nome}: nenhuma marcação identificada; confirmar faltas ou período trabalhado`);
+    }
     if (colaborador.competencia_ok === false) {
       itens.push(`${nome}: competência divergente (${colaborador.competencia || "-"})`);
     }
@@ -878,13 +1066,6 @@ function CartaoPontoTable({ result, colaboradores = [] }) {
 
   return (
     <>
-      <div className="assinatura-resumo">
-        <strong>Assinatura:</strong> {resumo.tipo_predominante || "-"}
-        <span>
-          Digital: {resumo.assinatura_digital || 0} | Manual/Rubrica: {resumo.assinatura_manual_rubrica || 0} | Ausente: {resumo.assinatura_ausente || 0}
-        </span>
-      </div>
-
       <div className="cartao-status">
         <div><strong>Status:</strong> {result?.status || "-"}</div>
         <div><strong>Mensagem:</strong> {result?.mensagem || "-"}</div>
@@ -912,7 +1093,11 @@ function CartaoPontoTable({ result, colaboradores = [] }) {
                     <StatusCell ok={Boolean(colaborador.assinatura)} label={assinaturaLabel(colaborador)} />
                   </td>
                   <td>
-                    <StatusCell ok={Boolean(colaborador.marcacoes)} failLabel="INCOMPLETO" />
+                    <StatusCell
+                      ok={Boolean(colaborador.marcacoes)}
+                      label="OK"
+                      failLabel={colaborador.marcacoes_status === "REVISAR" ? "Revisar" : "Pendente"}
+                    />
                   </td>
                 </tr>
               ))}
@@ -922,17 +1107,6 @@ function CartaoPontoTable({ result, colaboradores = [] }) {
       ) : (
         <div className="muted" style={{ marginTop: "8px" }}>
           Nenhum colaborador com nome válido foi identificado neste cartão ponto.
-        </div>
-      )}
-
-      {avisosGlobais.length > 0 && (
-        <div className="pendencias">
-          <strong>Avisos globais:</strong>
-          <ul>
-            {avisosGlobais.map((aviso, index) => (
-              <li key={`${aviso}-${index}`}>{aviso}</li>
-            ))}
-          </ul>
         </div>
       )}
 
@@ -958,6 +1132,22 @@ function appendCardFields(body, form, config) {
 }
 
 function appendCardFiles(body, form, config) {
+  if (config.id === "fgts") {
+    const completo = form.elements.namedItem("fgts_digital");
+    const relatorio = form.elements.namedItem("relatorio_fgts");
+    const arquivosRelatorio = [
+      ...Array.from(completo?.files || []),
+      ...Array.from(relatorio?.files || []),
+    ];
+    for (const arquivo of arquivosRelatorio) body.append("relatorio_fgts", arquivo);
+
+    const guia = form.elements.namedItem("guia_fgts");
+    if (guia?.files?.length) {
+      for (const selected of Array.from(guia.files)) body.append("guia_fgts", selected);
+    }
+    return;
+  }
+
   for (const file of config.files || []) {
     const input = form.elements.namedItem(file.name);
     if (!input?.files?.length) continue;
@@ -975,6 +1165,91 @@ function buildCardFormData(form, config) {
   return body;
 }
 
+function novoColaboradorCartao() {
+  return { id: `${Date.now()}-${Math.random().toString(16).slice(2)}`, nome: "", file: null };
+}
+
+function CartaoPontoUpload({ mode, onModeChange, rows, onRowsChange }) {
+  function updateRow(id, changes) {
+    onRowsChange((current) => current.map((row) => (row.id === id ? { ...row, ...changes } : row)));
+  }
+
+  function removeRow(id) {
+    onRowsChange((current) => {
+      if (current.length === 1) return [{ ...current[0], nome: "", file: null }];
+      return current.filter((row) => row.id !== id);
+    });
+  }
+
+  return (
+    <div className="cartao-upload-box">
+      <div className="cartao-mode-switch" role="group" aria-label="Modo de envio do cartão ponto">
+        <button
+          className={`cartao-mode-btn ${mode === "unico" ? "is-active" : ""}`}
+          type="button"
+          onClick={() => onModeChange("unico")}
+        >
+          Arquivo único
+        </button>
+        <button
+          className={`cartao-mode-btn ${mode === "separado" ? "is-active" : ""}`}
+          type="button"
+          onClick={() => onModeChange("separado")}
+        >
+          Colaboradores e documentos separados
+        </button>
+      </div>
+
+      {mode === "unico" ? (
+        <div className="field">
+          <label htmlFor="cartao-file">Arquivo do cartão ponto</label>
+          <input id="cartao-file" type="file" name="file" multiple accept=".pdf,.png,.jpg,.jpeg" required />
+          <span className="field-hint">Use esta opção para um PDF único ou para vários arquivos sem vinculação manual.</span>
+        </div>
+      ) : (
+        <div className="cartao-separado">
+          <p className="field-hint cartao-separado-intro">
+            Cadastre o nome e selecione o documento correspondente para cada colaborador.
+          </p>
+          {rows.map((row, index) => (
+            <div className="cartao-colaborador-row" key={row.id}>
+              <div className="field">
+                <label htmlFor={`cartao-colaborador-${row.id}`}>Colaborador {index + 1}</label>
+                <input
+                  id={`cartao-colaborador-${row.id}`}
+                  type="text"
+                  value={row.nome}
+                  onChange={(event) => updateRow(row.id, { nome: event.target.value })}
+                  placeholder="Nome completo"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor={`cartao-documento-${row.id}`}>Documento do cartão ponto</label>
+                <input
+                  id={`cartao-documento-${row.id}`}
+                  type="file"
+                  name="file"
+                  accept=".pdf,.png,.jpg,.jpeg"
+                  onChange={(event) => updateRow(row.id, { file: event.target.files?.[0] || null })}
+                  required
+                />
+              </div>
+              <button className="cartao-remove-btn" type="button" onClick={() => removeRow(row.id)}>
+                Remover
+              </button>
+            </div>
+          ))}
+          <button className="cartao-add-btn" type="button" onClick={() => onRowsChange((current) => [...current, novoColaboradorCartao()])}>
+            + Adicionar colaborador
+          </button>
+          <input type="hidden" name="nomes_colaboradores" value={JSON.stringify(rows.map((row) => row.nome))} readOnly />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ValidatorCard({
   config,
   onPackageReady,
@@ -983,6 +1258,8 @@ function ValidatorCard({
 }) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  const [cartaoMode, setCartaoMode] = useState("unico");
+  const [cartaoRows, setCartaoRows] = useState([novoColaboradorCartao()]);
 
   useEffect(() => {
     if (externalResult !== undefined) {
@@ -1007,6 +1284,58 @@ function ValidatorCard({
         if (typeof onPackageReady === "function") {
           onPackageReady(files);
         }
+        return;
+      }
+
+      if (config.id === "fgts") {
+        const form = event.currentTarget;
+        const arquivoCompleto = form.elements.namedItem("fgts_digital");
+        const arquivoRelatorio = form.elements.namedItem("relatorio_fgts");
+        if (!arquivoCompleto?.files?.length && !arquivoRelatorio?.files?.length) {
+          setResult({
+            status: "Erro",
+            mensagem: "Envie o PDF completo do FGTS Digital ou a Relação de Trabalhadores.",
+          });
+          return;
+        }
+      }
+
+      if (config.id === "cartao" && cartaoMode === "separado") {
+        const rowsValidas = cartaoRows.filter((row) => row.nome.trim() && row.file);
+        if (!rowsValidas.length || rowsValidas.length !== cartaoRows.length) {
+          setResult({
+            status: "Erro",
+            mensagem: "Informe o nome e o documento de cada colaborador.",
+          });
+          return;
+        }
+
+        const divergencias = rowsValidas
+          .map((row) => {
+            const nomeArquivo = cartaoNomeArquivo(row.file);
+            if (!nomeArquivo || cartaoNomesParecidos(row.nome, nomeArquivo)) return "";
+            return `Associação inválida: o colaborador informado '${row.nome.trim()}' não corresponde ao arquivo '${row.file.name}' ('${nomeArquivo}'). Selecione o PDF correto.`;
+          })
+          .filter(Boolean);
+        if (divergencias.length) {
+          setResult({
+            status: "Reprovado",
+            mensagem: `${divergencias.length} associação(ões) inválida(s). Verifique o nome e o PDF de cada colaborador.`,
+            erros: divergencias,
+            avisos: divergencias,
+            avisos_globais: divergencias,
+            colaboradores: [],
+          });
+          return;
+        }
+
+        const body = new FormData();
+        appendCardFields(body, event.currentTarget, config);
+        body.append("nomes_colaboradores", JSON.stringify(rowsValidas.map((row) => row.nome.trim())));
+        rowsValidas.forEach((row) => body.append("file", row.file, row.file.name));
+        const response = await fetch(config.action, { method: "POST", body });
+        const data = await response.json();
+        setResult(data);
         return;
       }
 
@@ -1040,7 +1369,7 @@ function ValidatorCard({
   return (
     <section className="card">
       <h2>{config.title}</h2>
-      <form onSubmit={onSubmit}>
+      <form data-config-id={config.id} onSubmit={onSubmit}>
         {(config.fields || []).map((field) => {
           const { label, options, ...inputProps } = field;
           return (
@@ -1061,22 +1390,31 @@ function ValidatorCard({
           );
         })}
 
-        {(config.files || []).map((file) => (
-          <div className="field" key={file.name}>
-            <label htmlFor={`${config.id}-${file.name}`}>{file.label}</label>
-            <input
-              id={`${config.id}-${file.name}`}
-              type="file"
-              name={file.name}
-              multiple={file.multiple}
-              required={file.required}
-              accept={file.accept || ".pdf,.png,.jpg,.jpeg"}
-              {...(file.directory ? { webkitdirectory: "true", directory: "" } : {})}
-            />
-          </div>
-        ))}
+        {config.id === "cartao" ? (
+          <CartaoPontoUpload
+            mode={cartaoMode}
+            onModeChange={setCartaoMode}
+            rows={cartaoRows}
+            onRowsChange={setCartaoRows}
+          />
+        ) : (config.files || []).map((file) => (
+            <div className="field" key={file.name}>
+              <label htmlFor={`${config.id}-${file.name}`}>{file.label}</label>
+              <input
+                id={`${config.id}-${file.name}`}
+                type="file"
+                name={file.name}
+                multiple={file.multiple !== false}
+                required={file.required}
+                accept={file.accept || ".pdf,.png,.jpg,.jpeg"}
+                {...(file.directory ? { webkitdirectory: "true", directory: "" } : {})}
+              />
+              {file.hint && <span className="field-hint">{file.hint}</span>}
+              {file.multiple !== false && <span className="field-hint">Você pode selecionar mais de um arquivo.</span>}
+            </div>
+          ))}
 
-        <button className="btn" type="submit" disabled={loading}>
+        <button className="btn btn-blue" type="submit" disabled={loading}>
           {loading
             ? (config.id === "pacote" ? "Importando..." : "Validando...")
             : (config.submitLabel || "Validar")}
@@ -1084,7 +1422,7 @@ function ValidatorCard({
       </form>
 
       {result && (
-        <div className={`resultado ${statusClass(result.status)}`}>
+        <div className={`resultado ${statusClass(result.status)}`} aria-live="polite">
           {config.id !== "fgts" && config.id !== "folha" && config.id !== "pacote" && config.id !== "cartao" && config.id !== "holerite" && (
             <>
               <strong>Status:</strong> {result.status || "-"}
@@ -1189,6 +1527,25 @@ export default function ValidatorDashboard() {
         for (const validator of validators) {
           if (validator.id === "pacote") continue;
 
+          if (validator.id === "cartao") {
+            const form = document.querySelector('form[data-config-id="cartao"]');
+            const nomesInput = form?.elements.namedItem("nomes_colaboradores");
+            const inputs = Array.from(form?.querySelectorAll('input[name="file"]') || []);
+            const arquivos = inputs.flatMap((input) => Array.from(input.files || []));
+            if (!arquivos.length) continue;
+
+            const body = new FormData();
+            const competencia = form?.elements.namedItem("competencia");
+            if (competencia) body.append("competencia", competencia.value || "");
+            if (nomesInput?.value) body.append("nomes_colaboradores", nomesInput.value);
+            arquivos.forEach((arquivo) => body.append("file", arquivo));
+
+            const response = await fetch(validator.action, { method: "POST", body });
+            next[validator.id] = await response.json();
+            algumaValidacaoExecutada = true;
+            continue;
+          }
+
           const fileInputs = (validator.files || []).map((file) =>
             document.getElementById(`${validator.id}-${file.name}`)
           );
@@ -1248,7 +1605,10 @@ export default function ValidatorDashboard() {
     <>
       <header className="main-header">
         <img src="/img/logo-mse.png" alt="MSE Engenharia" />
-        <strong>MSE ENGENHARIA - Validador Gestao Documental</strong>
+        <div className="header-copy">
+          <span className="header-eyebrow">MSE ENGENHARIA</span>
+          <strong>Validador de Gestão Documental</strong>
+        </div>
       </header>
       <main className="container">
         <div className="grid">
@@ -1262,12 +1622,12 @@ export default function ValidatorDashboard() {
           ))}
         </div>
         <section className="card" style={{ marginTop: 16 }}>
-          <h2>Validacao Geral</h2>
-          <button className="btn" type="button" disabled={validateLoading} onClick={validarTudo}>
+          <h2>Validação geral</h2>
+          <button className="btn btn-blue" type="button" disabled={validateLoading} onClick={validarTudo}>
             {validateLoading ? "Validando..." : "Validar"}
           </button>
           <p className="muted" style={{ marginTop: 8 }}>
-            O retorno da validacao sera exibido em cada card de documento correspondente.
+            O retorno da validação será exibido em cada cartão de documento correspondente.
           </p>
         </section>
       </main>

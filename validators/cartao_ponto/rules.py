@@ -11,8 +11,10 @@ def validar_cartao_ponto(colaboradores):
     sem_assinatura = []
     assinatura_inconclusiva = []
     assinatura_fora_zona = []
+    assinatura_digital_sem_foto = []
     competencia_divergente = []
     sem_marcacao = []
+    marcacao_revisar = []
     com_indicio_rasura = []
     sem_data = []
 
@@ -35,11 +37,18 @@ def validar_cartao_ponto(colaboradores):
             if zona and zona not in {"rodape", "meio"}:
                 assinatura_fora_zona.append(nome)
 
+        tipo_assinatura = str(c.get("assinatura_tipo") or "").lower()
+        e_digital = bool(c.get("assinatura_digital")) or "digital" in tipo_assinatura
+        if e_digital and not bool(c.get("foto_facial")):
+            assinatura_digital_sem_foto.append(nome)
+
         if c.get("competencia_ok") is False:
             competencia_divergente.append(f"{nome} ({c.get('competencia') or '-'})")
 
         if not c.get("marcacoes"):
             sem_marcacao.append(nome)
+        elif c.get("marcacoes_leitura_revisar") or c.get("marcacoes_status") == "REVISAR":
+            marcacao_revisar.append(nome)
         if c.get("indicio_rasura_horario_britanico"):
             com_indicio_rasura.append(nome)
 
@@ -58,11 +67,27 @@ def validar_cartao_ponto(colaboradores):
         for nome in assinatura_fora_zona:
             avisos.append(f"Colaborador {nome} possui assinatura detectada fora da zona esperada.")
 
+    if assinatura_digital_sem_foto:
+        for nome in assinatura_digital_sem_foto:
+            erros.append(f"Colaborador {nome} possui assinatura digital sem foto facial identificada.")
+
     if competencia_divergente:
         erros.append("Competencia divergente para: " + ", ".join(competencia_divergente))
 
     if sem_marcacao:
-        erros.append("Colaborador(es) sem marcacoes: " + ", ".join(sem_marcacao))
+        # Dias sem batida podem representar falta, admissao/desligamento ou
+        # contrato parcial. A ausencia de registros nao e, sozinha, erro de
+        # leitura nem motivo para reprovar o cartao.
+        avisos.append(
+            "Nenhuma marcação identificada para: "
+            + ", ".join(sem_marcacao)
+            + ". Conferir faltas, admissão/desligamento ou período trabalhado."
+        )
+    if marcacao_revisar:
+        avisos.append(
+            "Marcações identificadas, mas é necessário revisar a interpretação dos horários: "
+            + ", ".join(marcacao_revisar)
+        )
     if com_indicio_rasura:
         erros.append("Indicio de rasura por horario rigido (britanico): " + ", ".join(com_indicio_rasura))
 
@@ -86,8 +111,10 @@ def validar_cartao_ponto(colaboradores):
             "sem_assinatura": len(sem_assinatura),
             "assinatura_inconclusiva": len(assinatura_inconclusiva),
             "assinatura_fora_zona": len(assinatura_fora_zona),
+            "assinatura_digital_sem_foto": len(assinatura_digital_sem_foto),
             "competencia_divergente": len(competencia_divergente),
             "sem_marcacao": len(sem_marcacao),
+            "marcacao_revisar": len(marcacao_revisar),
             "com_indicio_rasura": len(com_indicio_rasura),
             "sem_data": len(sem_data),
         },

@@ -1,5 +1,6 @@
 ﻿import os
 import re
+import time
 import unicodedata
 from difflib import SequenceMatcher
 from collections import Counter
@@ -25,6 +26,7 @@ from utils.digital_signature_detection import detectar_autenticacao_digital
 from utils.gemini.cartao_ponto import extrair_cartao_ponto_pdf
 from utils.openai.cartao_ponto import extrair_cartao_ponto_openai_pdf
 from utils.openai.cartao_ponto import analisar_pagina_cartao_ponto_openai_vision
+from utils.htr_handwriting import extrair_nome_htr_cartao_ponto, htr_modelo_info
 from utils.ocr import extrair_documento_inteligente
 from utils.signature_detection import detectar_rubrica_global_evidencias
 from utils.tesseract_config import pytesseract
@@ -47,6 +49,70 @@ def _log_openai_key_context():
         f"[OPENAI KEY] runtime_set={bool(key_runtime)} len={len(key_runtime)} "
         f"prefix={pref} file_match={same}"
     )
+
+
+def detectar_foto_facial_cartao_ponto(caminho_arquivo, limite_paginas=10):
+    """Detecta evidência visual de foto facial em assinatura digital."""
+    resultado = {
+        "foto_facial": False,
+        "foto_facial_confianca": 0.0,
+        "foto_facial_paginas": [],
+        "foto_facial_metodo": "opencv_haar_face",
+    }
+    if not caminho_arquivo or not os.path.exists(caminho_arquivo):
+        resultado["foto_facial_metodo"] = "arquivo_inexistente"
+        return resultado
+    try:
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        detector = cv2.CascadeClassifier(cascade_path)
+        if detector.empty():
+            resultado["foto_facial_metodo"] = "classificador_indisponivel"
+            return resultado
+        with fitz.open(caminho_arquivo) as doc:
+            for indice in range(min(len(doc), max(1, int(limite_paginas)))):
+                imagem = renderizar_pagina_pdf(caminho_arquivo, indice, dpi=220)
+                if imagem is None or getattr(imagem, "size", 0) == 0:
+                    continue
+                gray = cv2.cvtColor(imagem, cv2.COLOR_BGR2GRAY) if len(imagem.shape) == 3 else imagem
+                gray = cv2.equalizeHist(gray)
+                faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(35, 35))
+                if len(faces):
+                    maior = max(int(w * h) for (_x, _y, w, h) in faces)
+                    area = max(1, int(gray.shape[0] * gray.shape[1]))
+                    resultado["foto_facial"] = True
+                    resultado["foto_facial_confianca"] = round(min(0.99, max(0.70, maior / area * 18.0)), 4)
+                    resultado["foto_facial_paginas"].append(indice + 1)
+    except Exception as exc:
+        resultado["foto_facial_metodo"] = f"erro:{type(exc).__name__}"
+    return resultado
+
+
+def aplicar_validacao_facial_assinatura_digital(colaboradores, autenticacao_digital, caminho_arquivo):
+    """Anexa a evidência facial aos colaboradores com assinatura digital."""
+    autenticacao = autenticacao_digital if isinstance(autenticacao_digital, dict) else {}
+    global_digital = bool(autenticacao.get("assinatura_digital"))
+    if not global_digital and not any(
+        "digital" in str(c.get("assinatura_tipo") or "").lower()
+        for c in (colaboradores or [])
+    ):
+        return autenticacao
+    facial = detectar_foto_facial_cartao_ponto(caminho_arquivo)
+    autenticacao.update({
+        "foto_facial": bool(facial.get("foto_facial")),
+        "foto_facial_confianca": float(facial.get("foto_facial_confianca") or 0.0),
+        "foto_facial_paginas": list(facial.get("foto_facial_paginas") or []),
+        "foto_facial_metodo": facial.get("foto_facial_metodo") or "opencv_haar_face",
+    })
+    for colaborador in colaboradores or []:
+        tipo = str(colaborador.get("assinatura_tipo") or "").lower()
+        if not (global_digital or "digital" in tipo):
+            continue
+        colaborador["assinatura_digital"] = True
+        colaborador["foto_facial"] = bool(facial.get("foto_facial"))
+        colaborador["foto_facial_confianca"] = float(facial.get("foto_facial_confianca") or 0.0)
+        colaborador["foto_facial_paginas"] = list(facial.get("foto_facial_paginas") or [])
+        colaborador["foto_facial_metodo"] = facial.get("foto_facial_metodo") or "opencv_haar_face"
+    return autenticacao
 
 
 def _corrigir_texto_quebrado(valor):
@@ -224,6 +290,272 @@ def _nome_key(nome):
     return (nome or "").strip().lower()
 
 
+def _nome_candidato_do_arquivo(caminho_arquivo):
+    """Extrai um nome confiável quando o arquivo foi salvo com o nome do colaborador."""
+    base = os.path.splitext(os.path.basename(str(caminho_arquivo or "")))[0]
+    # O bridge do Next salva os uploads como UUID_nome-original.pdf.
+    base = re.sub(
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_",
+        "",
+        base,
+    )
+    base = re.sub(r"\s*\(\d+\)\s*$", "", base)
+    base = re.sub(r"[_-]+", " ", base)
+    base = re.sub(
+        r"\b(cart[aã]o|ponto|folha|documento|arquivo|digitalizado|scan|frente|verso|compet[eê]ncia)\b",
+        " ",
+        base,
+        flags=re.IGNORECASE,
+    )
+    nome = normalizar_nome_colaborador(base)
+    return nome if eh_nome_colaborador_valido(nome) else ""
+
+
+def avaliar_qualidade_arquivo_cartao_ponto(caminho_arquivo):
+    """Avalia legibilidade e identifica PDF digital, escaneado ou fotografia.
+
+    A avaliação usa o conteúdo real da página, não somente a extensão do
+    arquivo: resolução da imagem incorporada, nitidez, contraste, área útil e
+    existência de texto nativo. Isso permite bloquear nomes parcialmente
+    reconhecidos quando a fonte visual não é confiável.
+    """
+    paginas = []
+    try:
+        with fitz.open(caminho_arquivo) as doc:
+            for indice, page in enumerate(doc, start=1):
+                rect = page.rect
+                page_area = max(1.0, float(rect.width * rect.height))
+                texto = str(page.get_text("text") or "").strip()
+                imagens = page.get_images(full=True) or []
+                maior_imagem = None
+                maior_area_imagem = 0.0
+                imagem_dpi = 0.0
+                cobertura_imagem = 0.0
+                for imagem in imagens:
+                    try:
+                        xref = int(imagem[0])
+                        meta = doc.extract_image(xref) or {}
+                        iw, ih = int(meta.get("width") or 0), int(meta.get("height") or 0)
+                        rects = page.get_image_rects(xref) or []
+                        area = max([float(r.width * r.height) for r in rects] or [0.0])
+                        if area > maior_area_imagem:
+                            maior_area_imagem = area
+                            maior_imagem = (iw, ih)
+                        if iw > 0 and ih > 0:
+                            dpi_x = iw / max(1.0, float(rect.width)) * 72.0
+                            dpi_y = ih / max(1.0, float(rect.height)) * 72.0
+                            imagem_dpi = max(imagem_dpi, dpi_x, dpi_y)
+                    except Exception:
+                        continue
+                cobertura_imagem = min(1.0, maior_area_imagem / page_area) if maior_area_imagem else 0.0
+
+                pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if pix.n >= 3 else arr
+                gray = gray.astype(np.uint8)
+                media = float(gray.mean())
+                contraste = float(gray.std())
+                nitidez = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+                _, mascara = cv2.threshold(gray, 245, 255, cv2.THRESH_BINARY_INV)
+                mascara = cv2.morphologyEx(
+                    mascara,
+                    cv2.MORPH_CLOSE,
+                    cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)),
+                    iterations=2,
+                )
+                contornos, _ = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                area_documento = 0.0
+                borda = max(4, int(min(gray.shape[:2]) * 0.04))
+                if contornos:
+                    # Usa a mesma união de regiões do parser visual para não
+                    # medir somente a primeira quinzena de uma página com
+                    # dois cartões/blocos separados.
+                    recorte_info = recortar_area_documento_cartao(gray)
+                    area_documento = min(1.0, float(recorte_info.get("percentual_area_util") or 0.0))
+                faixas_borda = [
+                    gray[:borda, :], gray[-borda:, :], gray[:, :borda], gray[:, -borda:]
+                ]
+                pixels_borda = np.concatenate([faixa.reshape(-1) for faixa in faixas_borda])
+                media_borda = float(pixels_borda.mean()) if pixels_borda.size else media
+                contraste_borda = float(pixels_borda.std()) if pixels_borda.size else contraste
+
+                score_dpi = min(1.0, max(0.0, (imagem_dpi - 80.0) / 120.0)) if imagem_dpi else 0.35
+                score_nitidez = min(1.0, max(0.0, (nitidez - 35.0) / 900.0))
+                score_contraste = min(1.0, max(0.0, (contraste - 12.0) / 45.0))
+                score_area = min(1.0, max(0.0, (area_documento - 0.55) / 0.40)) if area_documento else 0.0
+                score = round(
+                    0.28 * score_dpi
+                    + 0.34 * score_nitidez
+                    + 0.20 * score_contraste
+                    + 0.18 * score_area,
+                    4,
+                )
+
+                indicios_foto = 0.0
+                if imagens and not texto:
+                    if area_documento < 0.72:
+                        indicios_foto += 0.55
+                    if media_borda < 235.0 and contraste_borda > 22.0:
+                        indicios_foto += 0.30
+                    if cobertura_imagem < 0.82:
+                        indicios_foto += 0.20
+                indicios_foto = min(1.0, indicios_foto)
+
+                motivos = []
+                if imagem_dpi and imagem_dpi < 120:
+                    motivos.append(f"resolução estimada baixa ({round(imagem_dpi)} DPI)")
+                if nitidez < 80:
+                    motivos.append("imagem desfocada ou comprimida")
+                if contraste < 18:
+                    motivos.append("baixo contraste")
+                if media < 45 or media > 250:
+                    motivos.append("iluminação/brilho inadequado")
+                if area_documento and area_documento < 0.65:
+                    motivos.append("documento ocupa pouca área da imagem")
+                if indicios_foto >= 0.60:
+                    motivos.append("indícios de fotografia do documento")
+
+                hard_flags = sum([
+                    bool(imagem_dpi and imagem_dpi < 120),
+                    nitidez < 80,
+                    contraste < 18,
+                    bool(area_documento and area_documento < 0.65),
+                ])
+                if indicios_foto >= 0.60:
+                    tipo = "foto"
+                elif imagens and texto:
+                    tipo = "misto_escaneado"
+                elif imagens:
+                    tipo = "escaneado"
+                else:
+                    tipo = "digital"
+                # A qualidade técnica da imagem não equivale à qualidade da
+                # extração. Fotografias têm perspectiva, reflexos e sombras
+                # que reduzem a confiabilidade do OCR mesmo com boa nitidez;
+                # por isso recebem uma penalização específica para extração.
+                if tipo == "foto":
+                    fator_extracao = max(0.55, 0.82 - (0.20 * indicios_foto))
+                else:
+                    fator_extracao = 1.0
+                qualidade_extracao = round(score * fator_extracao, 4)
+                qualidade_ruim = bool(
+                    score < 0.55
+                    or qualidade_extracao < 0.55
+                    or hard_flags >= 2
+                    or indicios_foto >= 0.75
+                )
+                paginas.append({
+                    "pagina": indice,
+                    "tipo": tipo,
+                    "qualidade": score,
+                    "qualidade_extracao": qualidade_extracao,
+                    "qualidade_ruim": qualidade_ruim,
+                    "dpi_estimado": round(imagem_dpi, 1),
+                    "nitidez": round(nitidez, 2),
+                    "contraste": round(contraste, 2),
+                    "area_documento": round(area_documento, 4),
+                    "cobertura_imagem": round(cobertura_imagem, 4),
+                    "texto_nativo": bool(texto),
+                    "indicio_fotografia": round(indicios_foto, 4),
+                    "motivos": motivos,
+                })
+    except Exception as exc:
+        return {
+            "disponivel": False,
+            "qualidade_ruim": True,
+            "tipo": "indeterminado",
+            "qualidade": 0.0,
+            "qualidade_extracao": 0.0,
+            "paginas": [],
+            "motivos": [f"não foi possível avaliar a qualidade: {exc}"],
+        }
+
+    ruins = [pagina for pagina in paginas if pagina.get("qualidade_ruim")]
+    score_medio = round(sum(float(p.get("qualidade") or 0.0) for p in paginas) / max(1, len(paginas)), 4)
+    score_extracao_medio = round(
+        sum(float(p.get("qualidade_extracao") or p.get("qualidade") or 0.0) for p in paginas)
+        / max(1, len(paginas)),
+        4,
+    )
+    tipos = Counter(str(p.get("tipo") or "indeterminado") for p in paginas)
+    tipo_dominante = tipos.most_common(1)[0][0] if tipos else "indeterminado"
+    motivos = []
+    for pagina in ruins:
+        for motivo in pagina.get("motivos") or []:
+            texto = f"Página {pagina.get('pagina')}: {motivo}"
+            if texto not in motivos:
+                motivos.append(texto)
+    return {
+        "disponivel": bool(paginas),
+        "tipo": tipo_dominante,
+        "tipos": dict(tipos),
+        "qualidade": score_medio,
+        "qualidade_extracao": score_extracao_medio,
+        "qualidade_ruim": bool(ruins),
+        "paginas_ruins": [p.get("pagina") for p in ruins],
+        "paginas": paginas,
+        "motivos": motivos,
+    }
+    base = re.sub(r"^[0-9a-fA-F-]{20,}_", "", base)
+    base = re.sub(r"\s*[\(\[]\s*\d+\s*[\)\]]\s*$", "", base)
+    base = re.sub(r"[_-]+", " ", base)
+    base = re.sub(
+        r"\b(cart[aã]o|ponto|folha|documento|arquivo|digitalizado|scan|frente|verso|compet[eê]ncia)\b",
+        " ",
+        base,
+        flags=re.IGNORECASE,
+    )
+    nome = normalizar_nome_colaborador(base)
+    if not eh_nome_colaborador_valido(nome):
+        return ""
+    tokens = [_nome_norm(token) for token in nome.split()]
+    if any(token in {"cartao", "ponto", "folha", "documento", "arquivo", "scan", "frente", "verso"} for token in tokens):
+        return ""
+    return nome
+
+
+def _validar_nome_associado_ao_arquivo(caminho_arquivo, nome_informado):
+    """Retorna erro quando o nome do arquivo contradiz o colaborador informado."""
+    esperado = normalizar_nome_colaborador(nome_informado)
+    nome_arquivo = _nome_candidato_do_arquivo(caminho_arquivo)
+    if not esperado or not nome_arquivo:
+        return None
+    similaridade = _similaridade_nome(esperado, nome_arquivo)
+    if similaridade >= 0.70:
+        return None
+    arquivo = os.path.basename(str(caminho_arquivo or ""))
+    return (
+        f"Associação inválida: o colaborador informado '{esperado}' não corresponde "
+        f"ao nome identificado no arquivo '{arquivo}' ('{nome_arquivo}'). "
+        "Selecione o PDF correto para este colaborador."
+    )
+
+
+def _resultado_reprovado_nome_rapido(caminho_arquivo, nome_informado, mensagem, tempos, motivo, ocr_doc=None):
+    """Retorno curto para divergência clara, sem executar as etapas pesadas."""
+    etapas = dict(tempos or {})
+    etapas["total"] = round(sum(float(valor or 0.0) for valor in etapas.values()), 3)
+    return _corrigir_payload_texto({
+        "arquivo": caminho_arquivo,
+        "status": "Reprovado",
+        "sucesso": False,
+        "mensagem": mensagem,
+        "colaboradores": [],
+        "erros": [mensagem],
+        "avisos": [mensagem],
+        "avisos_globais": [mensagem],
+        "nome_associacao": {"status": "divergente", "motivo": motivo, "nome_informado": nome_informado},
+        "ocr": {"metodo": (ocr_doc or {}).get("metodo"), "qualidade": (ocr_doc or {}).get("qualidade")},
+        "diagnostico_tempo": {
+            "etapas_ms": etapas,
+            "atalho_nome": True,
+            "ferramentas_executadas": ["nome_arquivo"] + (["ocr_nativo"] if ocr_doc else []),
+            "ferramentas_puladas": ["layout", "renderizacao", "tesseract_regional", "paddleocr", "htr", "assinatura", "marcacoes", "ia"],
+        },
+    })
+
+
 def _nome_norm(nome):
     txt = unicodedata.normalize("NFKD", str(nome or ""))
     txt = "".join(ch for ch in txt if not unicodedata.combining(ch))
@@ -272,7 +604,12 @@ def nome_valido_openai_cartao(nome, confianca=0.0):
         "HORARIO", "HORÃRIO", "JORNADA", "CNPJ", "CPF", "CTPS", "LTDA", "EIRELI", "EPP", "ME", "S/A",
     ]
     up = (nome or "").upper()
-    if any(b in up for b in bloqueios):
+    # Os termos de bloqueio representam rótulos/campos ou indicadores de
+    # empresa. A comparação por substring descartava nomes reais que apenas
+    # continham uma sequência curta, por exemplo ``NASCIMENTO`` contém ``ME``.
+    # Exigir limites de palavra mantém a proteção contra "ME", "LTDA", etc.,
+    # sem rejeitar nomes como Miguel Manoel do Nascimento.
+    if any(re.search(rf"(?<![A-ZÀ-Ý]){re.escape(b)}(?![A-ZÀ-Ý])", up) for b in bloqueios):
         return False
     # Em fallback visual, exige confianca minima para reduzir nomes "inventados"/ruidosos.
     try:
@@ -558,7 +895,7 @@ def processar_cartao_manual_escaneado_openai_vision(caminho_arquivo, competencia
 
 def detectar_cartao_manual_escaneado(resultados_paginas, ocr_doc):
     paginas = list(resultados_paginas or [])
-    if len(paginas) <= 2:
+    if not paginas:
         return False
     metodo = str((ocr_doc or {}).get("metodo") or "").lower()
     qualidade = float((ocr_doc or {}).get("qualidade") or 0.0)
@@ -566,7 +903,8 @@ def detectar_cartao_manual_escaneado(resultados_paginas, ocr_doc):
         return False
     layouts_ok = {"desconhecido", "imagem_escaneada_generica", "manual_frente", "manual_verso"}
     hits_layout = sum(1 for p in paginas if str(p.get("layout") or "").strip().lower() in layouts_ok)
-    if hits_layout < max(2, int(len(paginas) * 0.6)):
+    minimo_layout = max(1, int(round(len(paginas) * 0.6)))
+    if hits_layout < minimo_layout:
         return False
     texto = _nome_norm("\n".join([str(p.get("texto_pagina") or "") for p in paginas]))
     indicios = ["1 QUINZENA", "2 QUINZENA", "EMPREGADO", "MES", "ANO", "ASSINATURA", "RECEBI O SALDO"]
@@ -588,8 +926,10 @@ def agrupar_manual_frente_verso(resultados_paginas):
 
 
 def _extrair_competencia_manual_texto(texto, competencia_esperada=None):
-    t = _nome_norm(texto or "")
-    m = re.search(r"\b(0?[1-9]|1[0-2])[/-](20\d{2})\b", t)
+    t = _nome_norm(texto or "").upper()
+    # Evita extrair o mês da admissão como se fosse a competência:
+    # "19/02/2026" não pode virar "02/2026".
+    m = re.search(r"(?<![\d/])\b(0?[1-9]|1[0-2])[/-](20\d{2})\b", t)
     if m:
         return f"{int(m.group(1)):02d}/{m.group(2)}", False
     meses = {
@@ -609,9 +949,28 @@ def _extrair_competencia_manual_texto(texto, competencia_esperada=None):
 
 def extrair_nome_manual_visual(caminho_pdf, pagina, nomes_esperados=None):
     rec = preparar_imagem_cartao_manual(caminho_pdf, pagina, dpi=350)
-    faixa = rec.get("faixa_empregado")
+    faixa = rec.get("nome_htr")
+    if faixa is None or getattr(faixa, "size", 0) == 0:
+        faixa = rec.get("faixa_empregado")
     cab = rec.get("cabecalho")
     avisos = []
+
+    # Cartões manuais usam escrita à mão no campo EMPREGADO. O OCR comum
+    # costuma confundir rótulos como "LOCAL DO TRABALHO" com o nome; o TrOCR
+    # deve ter prioridade quando consegue ler a faixa dedicada.
+    htr_img = faixa if faixa is not None and getattr(faixa, "size", 0) > 0 else cab
+    htr_info = extrair_nome_htr_cartao_ponto(htr_img, nomes_esperados=nomes_esperados)
+    nome_htr = normalizar_nome_colaborador(htr_info.get("nome") or "")
+    if eh_nome_colaborador_valido(nome_htr) and (not _nome_parece_artefato_template(nome_htr)):
+        avisos.append("Nome extraido por HTR local antes de IA generativa.")
+        return {
+            "nome": nome_htr,
+            "confianca": float(htr_info.get("confianca") or 0.85),
+            "origem": "htr_local",
+            "avisos": avisos,
+            "diagnostico_htr": htr_info.get("diagnostico") or htr_modelo_info(),
+        }
+
     texto_local = ""
     if faixa is not None and getattr(faixa, "size", 0) > 0:
         texto_local = pytesseract.image_to_string(faixa, lang="por", config="--oem 1 --psm 6") or ""
@@ -622,8 +981,20 @@ def extrair_nome_manual_visual(caminho_pdf, pagina, nomes_esperados=None):
     if eh_nome_colaborador_valido(nome) and (not _nome_parece_artefato_template(nome)):
         return {"nome": nome, "confianca": float(nome_info.get("confianca") or 0.82), "origem": "ocr_local", "avisos": avisos}
 
+    nome_htr = normalizar_nome_colaborador(htr_info.get("nome") or "")
+    if eh_nome_colaborador_valido(nome_htr) and (not _nome_parece_artefato_template(nome_htr)):
+        avisos.append("Nome extraido por HTR local antes de IA generativa.")
+        return {
+            "nome": nome_htr,
+            "confianca": float(htr_info.get("confianca") or 0.85),
+            "origem": "htr_local",
+            "avisos": avisos,
+            "diagnostico_htr": htr_info.get("diagnostico") or htr_modelo_info(),
+        }
+
     # Fallback IA somente ChatGPT/OpenAI (sem Gemini no mÃ³dulo de cartÃ£o ponto).
-    candidatos = _nomes_openai_cartao(caminho_pdf, competencia_esperada=None)
+    ia_explicitamente_habilitada = str(os.getenv("CARTAO_PONTO_USAR_IA", "0")).strip().lower() in {"1", "true", "sim", "yes"}
+    candidatos = _nomes_openai_cartao(caminho_pdf, competencia_esperada=None) if ia_explicitamente_habilitada else []
     nome_ia = ""
     if nomes_esperados:
         melhor = ""
@@ -640,8 +1011,8 @@ def extrair_nome_manual_visual(caminho_pdf, pagina, nomes_esperados=None):
         nome_ia = normalizar_nome_colaborador(candidatos[0])
     if eh_nome_colaborador_valido(nome_ia) and (not _nome_parece_artefato_template(nome_ia)):
         avisos.append("Nome extraÃ­do por IA visual no cabeÃ§alho.")
-        return {"nome": nome_ia, "confianca": 0.75, "origem": "ia_visual", "avisos": avisos}
-    return {"nome": "", "confianca": 0.0, "origem": "nao_encontrado", "avisos": avisos}
+        return {"nome": nome_ia, "confianca": 0.75, "origem": "ia_visual", "avisos": avisos, "diagnostico_htr": htr_info.get("diagnostico") if "htr_info" in locals() else htr_modelo_info()}
+    return {"nome": "", "confianca": 0.0, "origem": "nao_encontrado", "avisos": avisos, "diagnostico_htr": htr_info.get("diagnostico") if "htr_info" in locals() else htr_modelo_info()}
 
 
 def _evidencia_visual_marcacoes(img_tabela):
@@ -869,6 +1240,179 @@ def _similaridade_nome(a: str, b: str) -> float:
     return inter / uni
 
 
+def _primeiro_nome_evidencia(texto: str) -> str:
+    """Obtém somente o primeiro token útil de uma leitura parcial."""
+    texto = normalizar_nome_colaborador(texto)
+    if not texto:
+        return ""
+    bloqueados = {
+        "desc", "remun", "local", "trabalho", "empregado", "funcionario",
+        "funcionaria", "colaborador", "nome", "assinatura", "periodo",
+        "jornada", "horario", "entrada", "saida", "folha", "ponto",
+        "atividade", "economica", "empresa", "cpf", "cnpj",
+    }
+    for token in re.findall(r"[A-Za-zÀ-ÿ]{4,}", texto):
+        token_norm = _nome_norm(token)
+        if token_norm not in bloqueados and token_norm.isalpha():
+            return token
+    return ""
+
+
+def _encontrar_primeiro_nome_por_similaridade(texto: str, nome_referencia: str) -> str:
+    """Encontra no OCR uma grafia próxima do primeiro nome esperado."""
+    esperado = _primeiro_nome_evidencia(nome_referencia)
+    esperado_norm = _nome_norm(esperado)
+    if len(esperado_norm) < 4:
+        return ""
+    melhor = ""
+    melhor_score = 0.0
+    for token in re.findall(r"[A-Za-zÀ-ÿ]{4,}", str(texto or "")):
+        candidato = _primeiro_nome_evidencia(token)
+        if not candidato:
+            continue
+        score = SequenceMatcher(None, esperado_norm, _nome_norm(candidato)).ratio()
+        if score > melhor_score:
+            melhor = candidato
+            melhor_score = score
+    return melhor if melhor_score >= 0.80 else ""
+
+
+def _encontrar_nome_completo_por_similaridade(texto: str, nome_referencia: str):
+    """Procura uma linha OCR que corresponda ao nome esperado com ruído.
+
+    Em cartões escaneados, o nome pode sair como ``acto de ampor Alwr`` ou
+    ``iistiano de 0.5ouga``. A comparação somente do primeiro token perde
+    esses casos; a linha inteira conserva evidência suficiente sem aceitar o
+    nome do arquivo de forma cega.
+    """
+    referencia = normalizar_nome_colaborador(nome_referencia)
+    ref_norm = _nome_norm(referencia)
+    ref_tokens = ref_norm.split()
+    if len(ref_tokens) < 2:
+        return "", 0.0, ""
+
+    melhor = ("", 0.0, "")
+    linhas = [re.sub(r"\s+", " ", str(linha or "")).strip() for linha in str(texto or "").splitlines()]
+    for linha in linhas:
+        if not linha:
+            continue
+        # Retira dígitos/pontuação que o OCR costuma inserir dentro da escrita,
+        # mas mantém as palavras para comparar a sequência completa.
+        limpa = re.sub(r"\d+", "", linha)
+        palavras = re.findall(r"[A-Za-zÀ-ÿ]{2,}", limpa)
+        if len(palavras) < 2:
+            continue
+        tamanho_min = max(2, len(ref_tokens) - 1)
+        tamanho_max = min(len(palavras), len(ref_tokens) + 1)
+        for tamanho in range(tamanho_min, tamanho_max + 1):
+            for inicio in range(0, len(palavras) - tamanho + 1):
+                candidato = " ".join(palavras[inicio:inicio + tamanho])
+                if not _nome_colaborador_valido(candidato):
+                    continue
+                cand_norm = _nome_norm(candidato)
+                score = SequenceMatcher(None, cand_norm, ref_norm).ratio()
+                if score > melhor[1]:
+                    melhor = (candidato, score, linha)
+    return melhor
+
+
+def _avaliar_associacao_nome(
+    nome_esperado,
+    nome_extraido,
+    confianca=0.0,
+    parcial=False,
+    primeiro_nome_extraido="",
+):
+    """Compara o nome digitado com a evidência lida no cartão ponto.
+
+    O nome informado não deve mascarar uma leitura manuscrita contraditória.
+    A saída separa confirmação, divergência clara e leitura inconclusiva para
+    que somente a primeira possa seguir para aprovação.
+    """
+    esperado = normalizar_nome_colaborador(nome_esperado)
+    extraido = normalizar_nome_colaborador(nome_extraido)
+    if not esperado:
+        return {"status": "sem_referencia", "score": 0.0, "motivo": "nome informado ausente"}
+    primeiro_evidencia = normalizar_nome_colaborador(primeiro_nome_extraido)
+    if not extraido or not eh_nome_referencia_colaborador_valido(extraido):
+        if eh_nome_referencia_colaborador_valido(primeiro_evidencia):
+            # Permite continuar com uma leitura de apenas um token, por
+            # exemplo "Cristiano", sem transformar essa leitura em nome
+            # completo no cadastro.
+            extraido = primeiro_evidencia
+        else:
+            return {"status": "inconclusivo", "score": 0.0, "motivo": "nome manuscrito não identificado com segurança"}
+
+    esperado_norm = _nome_norm(esperado)
+    extraido_norm = _nome_norm(extraido)
+    score_tokens = _similaridade_nome(esperado, extraido)
+    score_caracteres = SequenceMatcher(None, esperado_norm, extraido_norm).ratio()
+    score = round(max(score_tokens, score_caracteres), 3)
+    if esperado_norm == extraido_norm:
+        return {"status": "confirmado", "score": 1.0, "motivo": "nome confirmado"}
+
+    palavras_esperadas = esperado_norm.split()
+    primeiro_esperado = palavras_esperadas[0] if palavras_esperadas else ""
+    primeiro_lido = _nome_norm(primeiro_nome_extraido or (extraido_norm.split()[0] if extraido_norm else ""))
+    if len(palavras_esperadas) > 1 and len(primeiro_esperado) >= 4 and len(primeiro_lido) >= 4:
+        score_primeiro = SequenceMatcher(None, primeiro_esperado, primeiro_lido).ratio()
+        # Em manuscritos, o sobrenome frequentemente fica ilegível. O primeiro
+        # nome legível é suficiente para confirmar a associação, desde que a
+        # leitura esteja próxima e não seja apenas um cabeçalho.
+        if score_primeiro >= 0.84 and (confianca >= 0.55 or parcial):
+            return {
+                "status": "confirmado",
+                "score": round(max(score, score_primeiro), 3),
+                "motivo": "primeiro nome compatível; sobrenome parcial",
+            }
+
+    if len(palavras_esperadas) == 1:
+        # Para nomes curtos, a similaridade por palavras é perigosa. Exige
+        # proximidade textual alta e rejeita nomes claramente diferentes.
+        if score_caracteres >= 0.86:
+            return {"status": "confirmado", "score": score, "motivo": "nome curto compatível"}
+        if score_caracteres < 0.60:
+            return {"status": "divergente", "score": score, "motivo": "nome curto diferente do nome extraído"}
+        return {"status": "inconclusivo", "score": score, "motivo": "nome curto parcialmente semelhante"}
+
+    # Ausência de qualquer palavra em comum é uma contradição forte, mesmo
+    # quando a leitura manuscrita foi marcada como parcial.
+    if score_tokens == 0.0 or score_tokens < 0.30:
+        return {"status": "divergente", "score": score, "motivo": "nenhuma palavra do nome coincide"}
+    if score_tokens >= 0.70 and score_caracteres >= 0.78 and not parcial and float(confianca or 0.0) >= 0.72:
+        return {"status": "confirmado", "score": score, "motivo": "nome compatível"}
+    if parcial or float(confianca or 0.0) < 0.72:
+        return {"status": "inconclusivo", "score": score, "motivo": "nome parcialmente reconhecido"}
+    return {"status": "inconclusivo", "score": score, "motivo": "similaridade insuficiente para confirmar"}
+
+
+def _nome_leitura_parcial(nome_result, pagina_resultado=None, nome_esperado=""):
+    """Detecta candidato de nome que parece incompleto/ambíguo."""
+    info = nome_result or {}
+    pagina_resultado = pagina_resultado or {}
+    origem = str(info.get("origem") or pagina_resultado.get("nome_origem") or "").strip().lower()
+    try:
+        confianca = float(info.get("confianca") or pagina_resultado.get("nome_confianca") or 0.0)
+    except Exception:
+        confianca = 0.0
+    diagnostico = pagina_resultado.get("diagnostico_htr") or info.get("diagnostico_htr") or {}
+    htr_resultado = diagnostico.get("resultado_htr") if isinstance(diagnostico, dict) else {}
+    texto_bruto = str((htr_resultado or {}).get("texto") or "").strip()
+
+    # Quando existe nome informado, a correção por similaridade não deve
+    # esconder que a imagem original foi lida apenas parcialmente.
+    if texto_bruto and nome_esperado:
+        if _similaridade_nome(texto_bruto, nome_esperado) < 0.90:
+            return True
+    if origem in {"htr_local", "trocr_local"}:
+        if confianca < 0.86:
+            return True
+        if texto_bruto and re.search(r"[^A-Za-zÀ-ÿ\s'-]", texto_bruto):
+            return True
+    # OCR de baixa confiança também não deve ser aceito em foto/scan ruim.
+    return bool(confianca and confianca < 0.72)
+
+
 def extrair_nome_colaborador_cartao(texto, linhas_ocr=None, nomes_esperados=None, modo_estrito=False):
     txt = str(texto or "")
     norm = _nome_norm(txt)
@@ -967,19 +1511,70 @@ def extrair_nome_colaborador_cartao(texto, linhas_ocr=None, nomes_esperados=None
                 if eh_nome_colaborador_valido(prox):
                     return {"nome": prox, "nome_encontrado": True, "confianca": 0.84, "origem": "ocr_linha", "ancora": "proxima_linha"}
 
+    # Alguns cartões escaneados não preservam a palavra "EMPREGADO" no OCR,
+    # mas preservam o nome manuscrito logo acima de campos estruturais como
+    # "Nº REGISTRO", "Nº CTPS" ou "FUNÇÃO". A página inteira continua sendo
+    # a fonte da leitura; esta etapa somente usa a ordem das linhas para
+    # localizar o candidato no campo de empregado.
+    campos_abaixo_do_nome = (
+        "N REGISTRO",
+        "Nº REGISTRO",
+        "N° REGISTRO",
+        "NUMERO DE REGISTRO",
+        "N CTPS",
+        "Nº CTPS",
+        "N° CTPS",
+        "FUNCAO",
+        "FUNÇÃO",
+    )
+    for i, ln in enumerate(linhas):
+        ln_up = _nome_norm(ln).upper()
+        if not any(_nome_norm(campo).upper() in ln_up for campo in campos_abaixo_do_nome):
+            continue
+        if i <= 0:
+            continue
+        candidato = normalizar_nome_colaborador(linhas[i - 1])
+        candidato = re.split(stop, candidato, flags=re.IGNORECASE)[0].strip()
+        if (
+            eh_nome_colaborador_valido(candidato)
+            and not _nome_parece_artefato_template(candidato)
+            and _nome_tem_padrao_humano(candidato)
+        ):
+            return {
+                "nome": candidato,
+                "nome_encontrado": True,
+                "confianca": 0.68,
+                "origem": "ocr_campo_adjacente",
+                "ancora": "campo_estrutural_posterior",
+            }
+
     # Fallback 2: varredura de linhas com padrÃ£o de nome humano
     for ln in linhas:
         nome_cand = normalizar_nome_colaborador(str(ln or ""))
         if _parece_linha_periodo_ou_escala(nome_cand):
             continue
-        if eh_nome_colaborador_valido(nome_cand):
+        if (
+            eh_nome_colaborador_valido(nome_cand)
+            and not _nome_parece_artefato_template(nome_cand)
+            and _nome_tem_padrao_humano(nome_cand)
+        ):
             return {"nome": nome_cand, "nome_encontrado": True, "confianca": 0.75, "origem": "ocr_linha", "ancora": "linha"}
     return {"nome": "", "nome_encontrado": False, "confianca": 0.0, "origem": "nao_encontrado", "ancora": ""}
 
 
 def classificar_layout_cartao_ponto(texto_ocr, pagina_numero=None):
     t = _nome_norm(texto_ocr or "").upper()
+    if "CARTAO DE PONTO CALCULADO" in t or "CARTÃO DE PONTO CALCULADO" in t:
+        return "cartao_ponto_calculado"
+    if "FOLHA DE PONTO INDIVIDUAL" in t or "FOLHA DE PONTO INDIVIDUAL DE TRABALHO" in t:
+        return "folha_individual_trabalho"
+    if "H-NORMAIS" in t and "H-EXTRAS" in t and "VALE" in t:
+        return "tabela_vale_diario"
+    if "EMPREGADO:" in t and "FOLHA DE PONTO" in t and ("ALMOCO" in t or "ALMOÇO" in t):
+        return "folha_ponto_dac"
     if all(k in t for k in ["DADOS DO COLABORADOR", "DADOS DO EMPREGADOR", "FOLHA DE PONTO"]) and ("NOME" in t or "REGISTROS" in t):
+        return "espelho_digital_colaborador"
+    if "DADOS DO COLABORADOR" in t and "REGISTROS" in t:
         return "espelho_digital_colaborador"
     if any(k in t for k in ["ASSINATURA DE:", "LOG DE ASSINATURA", "ASSINADO EM:", "FOTO ASSINATURA"]):
         return "assinatura_digital_log"
@@ -1005,6 +1600,19 @@ def extrair_nome_por_ancoras_generico(texto_ocr, layout):
         pads = [
             r"Nome\s+(.+?)\s+Raz[aã]o\s+Social",
             r"Dados do Colaborador.*?Nome\s+(.+?)\s+CPF",
+        ]
+    elif layout == "cartao_ponto_calculado":
+        pads = [
+            r"'?Nome\s*:\s*([^\n]{4,100})",
+        ]
+    elif layout == "folha_ponto_dac":
+        pads = [r"Empregado\s*:\s*([^\n]{4,100})"]
+    elif layout == "tabela_vale_diario":
+        pads = [r"Colaborador\s*:\s*([^\n]{4,100})"]
+    elif layout == "folha_individual_trabalho":
+        pads = [
+            r"Empregado\s*:\s*([^\n]{4,100})",
+            r"Nome\s*:\s*([^\n]{4,100})",
         ]
     elif layout == "assinatura_digital_log":
         pads = [r"Assinatura de:\s*([A-Za-zÀ-ÿ\s]+)"]
@@ -1047,7 +1655,10 @@ def nome_colaborador_valido_generico(nome, origem=None, layout=None):
         "HORARIO", "HORÁRIO", "JORNADA", "PERIODO", "PERÍODO", "CNPJ", "CPF", "CTPS", "LTDA", "EIRELI", "EPP", "ME", "S/A",
         "DATA", "REGISTROS", "TOTAL", "HORAS", "NORMAIS", "EXTRAS",
     ]
-    if any(b in up for b in bloqueios):
+    # Termos como "ME" devem ser bloqueados apenas quando aparecem como
+    # palavras/campos inteiros. Comparar por substring rejeita nomes válidos:
+    # "NASCIMENTO", por exemplo, contém a sequência "ME".
+    if any(re.search(rf"(?<![A-ZÀ-Ý]){re.escape(b)}(?![A-ZÀ-Ý])", up) for b in bloqueios):
         return False
     # Origem visual não depende de evidência no OCR local.
     if str(origem or "").strip().lower() == "openai_vision_pagina_inteira":
@@ -1159,6 +1770,39 @@ def _nome_parece_artefato_template(nome: str) -> bool:
     return False
 
 
+def _nome_tem_padrao_humano(nome: str) -> bool:
+    """Rejeita cabeçalhos, totais e fragmentos de tabela aceitos pelo OCR."""
+    n = normalizar_nome_colaborador(nome)
+    if not n or not eh_nome_colaborador_valido(n):
+        return False
+    tokens = [_nome_norm(t) for t in re.findall(r"[A-Za-zÀ-ÿ]+", n)]
+    if len(tokens) < 2 or any(len(t) < 2 for t in tokens):
+        return False
+    bloqueados = {
+        "total", "totais", "normais", "extras", "horas", "dias", "folha",
+        "ponto", "entrada", "saida", "desc", "remun", "salario", "descontos",
+        "empregador", "funcao", "periodo", "jornada", "atividade", "economica",
+        "ordem", "pinturas", "cartao", "colaborador", "assinar",
+        # Frases em inglês produzidas pelo OCR/visão não podem ser aceitas
+        # como nome de colaborador. Ex.: "Who Removes The Interest".
+        "who", "what", "where", "when", "why", "the", "removes", "remove",
+        "interest", "reads", "read", "employee", "employer", "signature",
+        "work", "activity", "hours", "entry", "exit", "period",
+        # Outras construções que o modelo de visão costuma inventar em
+        # cartões girados/escaneados: "To Be Listed Between..." e similares.
+        "to", "be", "listed", "between", "an", "influential", "there",
+        "are", "much", "likely", "found", "listed", "date", "name",
+        "person", "unknown", "written", "employee", "department",
+    }
+    if any(token in bloqueados for token in tokens):
+        return False
+    # Um nome humano comum precisa ter pelo menos duas palavras com conteúdo;
+    # isso elimina exemplos como "O Ene Ec Totais".
+    if sum(len(token) >= 3 for token in tokens) < 2:
+        return False
+    return True
+
+
 def _nome_confiavel_para_template_ruidoso(nome: str) -> bool:
     """
     Regra conservadora para PDF muito ruidoso:
@@ -1184,6 +1828,19 @@ def _nome_confiavel_para_template_ruidoso(nome: str) -> bool:
     if any(_nome_norm(p) in suspeitos for p in palavras):
         return False
     return True
+
+
+def eh_nome_referencia_colaborador_valido(nome: str) -> bool:
+    """Aceita também nomes de um único termo digitados na associação manual."""
+    nome_norm = normalizar_nome_colaborador(nome)
+    if eh_nome_colaborador_valido(nome_norm):
+        return True
+    palavras = _nome_norm(nome_norm).split()
+    if len(palavras) != 1 or len(palavras[0]) < 4:
+        return False
+    if not palavras[0].isalpha() or _parece_linha_periodo_ou_escala(nome_norm):
+        return False
+    return palavras[0] not in {"arquivo", "documento", "colaborador", "funcionario", "empregado"}
 
 
 def _inferir_modo_leitura(resultados_paginas):
@@ -1230,6 +1887,11 @@ def _inferir_modo_leitura(resultados_paginas):
             return "duas_paginas"
     # Fallback simples por volume/paridade para PDFs escaneados frente/verso.
     if max_pg >= 4 and (max_pg % 2 == 0):
+        return "duas_paginas"
+    # Um cartão frente/verso também pode ter somente duas folhas. Nesse caso
+    # a regra anterior (>= 4 páginas) não era alcançada e a segunda folha,
+    # que normalmente não repete o nome, era tratada como uma nova leitura.
+    if max_pg == 2 and pares_validos >= 1:
         return "duas_paginas"
     return "pagina_unica"
 
@@ -1518,6 +2180,12 @@ def _criar_item_colaborador_de_pagina(p, nome, competencia_esperada=None):
     return {
         "nome": nome,
         "colaborador": nome,
+        "nome_informado": p.get("nome_informado") or "",
+        "nome_extraido": p.get("nome_extraido") or "",
+        "nome_primeiro_extraido": p.get("nome_primeiro_extraido") or "",
+        "nome_associacao_status": p.get("nome_associacao_status") or "sem_referencia",
+        "nome_associacao_score": float(p.get("nome_associacao_score") or 0.0),
+        "nome_associacao_motivo": p.get("nome_associacao_motivo") or "",
         "paginas": [int(p.get("pagina") or 0)],
         "layout": p.get("layout") or "generico",
         "perfil_layout": _perfil_layout_cartao(p.get("layout")),
@@ -1527,7 +2195,17 @@ def _criar_item_colaborador_de_pagina(p, nome, competencia_esperada=None):
         "competencia_ok": bool((comp_lida or comp_herdada) and (not competencia_esperada or (comp_lida or comp_herdada) == competencia_esperada)),
         "marcacoes": bool(p.get("marcacoes_encontradas")),
         "marcacoes_encontradas": bool(p.get("marcacoes_encontradas")),
+        "marcacoes_visuais_identificadas": bool(p.get("marcacoes_visuais_identificadas")),
+        "marcacoes_leitura_revisar": bool(p.get("marcacoes_leitura_revisar")),
         "qtd_horarios": int(p.get("qtd_horarios") or 0),
+        "qtd_marcacoes_individuais": int(p.get("qtd_marcacoes_individuais") or 0),
+        "qtd_dias_completos": int(p.get("qtd_dias_completos") or 0),
+        "dias_incompletos": list(p.get("dias_incompletos") or []),
+        "dias_repouso": list(p.get("dias_repouso") or []),
+        "marcacoes_detalhadas": p.get("marcacoes_detalhadas"),
+        # Mantém separada a métrica de horários reconhecidos pela OCR da
+        # métrica principal de dias/linhas completas do cartão.
+        "qtd_horarios_distintos": int((p.get("marcacoes_info") or {}).get("qtd_horarios_distintos") or 0),
         "indicio_rasura_horario_britanico": bool(p.get("indicio_rasura_horario_britanico")),
         "rasura_motivo": p.get("rasura_motivo") or "",
         "assinatura": bool(p.get("assinatura")),
@@ -1541,6 +2219,42 @@ def _criar_item_colaborador_de_pagina(p, nome, competencia_esperada=None):
         "motivos": [],
         "avisos": avisos_item,
         "datado": True,
+    }
+
+
+def _mesclar_evidencia_marcacoes(destino, origem):
+    """Propaga evidência visual sem transformar leitura parcial em OK."""
+    destino["marcacoes_visuais_identificadas"] = bool(
+        destino.get("marcacoes_visuais_identificadas") or origem.get("marcacoes_visuais_identificadas")
+    )
+    destino["marcacoes_leitura_revisar"] = bool(
+        destino.get("marcacoes_leitura_revisar") or origem.get("marcacoes_leitura_revisar")
+    )
+    destino["qtd_marcacoes_individuais"] = int(destino.get("qtd_marcacoes_individuais") or 0) + int(
+        origem.get("qtd_marcacoes_individuais") or 0
+    )
+    destino["qtd_dias_completos"] = max(
+        int(destino.get("qtd_dias_completos") or 0),
+        int(origem.get("qtd_dias_completos") or 0),
+    )
+
+
+def _nome_parser_forte(nome_info, nome_bruto=""):
+    """Retorna a leitura estrutural quando ela já é confiável."""
+    info = nome_info or {}
+    nome = normalizar_nome_colaborador(info.get("nome") or nome_bruto)
+    confianca = float(info.get("confianca") or 0.0)
+    origem = str(info.get("origem") or "parser_layout").strip() or "parser_layout"
+    forte = bool(
+        eh_nome_colaborador_valido(nome)
+        and confianca >= 0.85
+        and not _nome_parece_artefato_template(nome)
+    )
+    return {
+        "forte": forte,
+        "nome": nome,
+        "confianca": confianca,
+        "origem": origem,
     }
 
 
@@ -1589,6 +2303,7 @@ def consolidar_colaboradores_template_fixo(resultados_paginas, competencia_esper
                 item["marcacoes_encontradas"] = bool(
                     item["qtd_horarios"] >= 8 or item.get("marcacoes_encontradas") or prox.get("marcacoes_encontradas")
                 )
+                _mesclar_evidencia_marcacoes(item, prox)
                 item["assinatura"] = True
                 item["assinatura_tipo"] = prox.get("assinatura_tipo") or item.get("assinatura_tipo")
                 item["assinatura_origem"] = prox.get("assinatura_origem") or item.get("assinatura_origem")
@@ -1609,18 +2324,31 @@ def consolidar_colaboradores_template_fixo(resultados_paginas, competencia_esper
         if not nome_ok:
             continue
         comp_ok = bool((c.get("competencia") or "").strip() and c.get("competencia") != "-" and (not competencia_esperada or c.get("competencia") == competencia_esperada))
-        marc_ok = bool(c.get("marcacoes_encontradas") or c.get("marcacoes")) and (not bool(c.get("indicio_rasura_horario_britanico")))
+        marcacoes_revisar = bool(c.get("marcacoes_leitura_revisar"))
+        marc_ok = bool(c.get("marcacoes_encontradas") or c.get("marcacoes")) and (not bool(c.get("indicio_rasura_horario_britanico"))) and (not marcacoes_revisar)
         ass_ok = bool(c.get("assinatura"))
         score, status_item = _score_status_colaborador(nome_ok, comp_ok, marc_ok, ass_ok)
         c["competencia_ok"] = comp_ok
         c["status"] = status_item
         c["score"] = score
+        qtd_marcacoes_lidas = int(c.get("qtd_horarios") or 0)
+        tem_marcacao_visual = bool(c.get("marcacoes_visuais_identificadas") or int(c.get("qtd_marcacoes_individuais") or 0) > 0)
+        # Diferencia ausência real de batidas de uma leitura parcial. Assim,
+        # um cartão com horários visíveis, mas sem interpretação segura, não
+        # é apresentado como "sem marcações"; fica explicitamente para revisão.
+        c["marcacoes_status"] = (
+            "OK" if marc_ok else ("REVISAR" if (qtd_marcacoes_lidas > 0 or tem_marcacao_visual) else "PENDENTE")
+        )
+        c["status_leitura"] = "REVISAR" if c["marcacoes_status"] == "REVISAR" else "OK"
         if not comp_ok:
             comp_lida = (c.get("competencia") or "-").strip() or "-"
             comp_ref = (competencia_esperada or "-").strip() or "-"
             c.setdefault("motivos", []).append(f"CompetÃªncia divergente/ausente (lida: {comp_lida} | esperada: {comp_ref})")
         if not marc_ok:
-            c.setdefault("motivos", []).append("MarcaÃ§Ãµes insuficientes")
+            if qtd_marcacoes_lidas > 0 or tem_marcacao_visual:
+                c.setdefault("motivos", []).append("Marcações identificadas — necessário revisar a interpretação dos horários")
+            else:
+                c.setdefault("motivos", []).append("Marcações insuficientes")
         if c.get("indicio_rasura_horario_britanico"):
             c.setdefault("motivos", []).append(c.get("rasura_motivo") or "IndÃ­cio de rasura por horÃ¡rio rÃ­gido.")
         if not ass_ok:
@@ -1668,6 +2396,7 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
                     or atual.get("marcacoes_encontradas")
                     or p.get("marcacoes_encontradas")
                 )
+                _mesclar_evidencia_marcacoes(atual, p)
                 atual["assinatura"] = True
                 atual["assinatura_tipo"] = p.get("assinatura_tipo") or atual.get("assinatura_tipo")
                 atual["assinatura_origem"] = p.get("assinatura_origem") or atual.get("assinatura_origem")
@@ -1691,6 +2420,7 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
                     or atual.get("marcacoes_encontradas")
                     or p.get("marcacoes_encontradas")
                 )
+                _mesclar_evidencia_marcacoes(atual, p)
                 if p.get("assinatura"):
                     atual["assinatura"] = True
                     atual["assinatura_tipo"] = p.get("assinatura_tipo") or atual.get("assinatura_tipo")
@@ -1717,6 +2447,7 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
                     or atual.get("marcacoes_encontradas")
                     or p.get("marcacoes_encontradas")
                 )
+                _mesclar_evidencia_marcacoes(atual, p)
                 if p.get("assinatura"):
                     atual["assinatura"] = True
                     atual["assinatura_tipo"] = p.get("assinatura_tipo") or atual.get("assinatura_tipo")
@@ -1739,14 +2470,35 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
                 "paginas": [pagina],
                 "layout": p.get("layout") or "generico",
                 "layout_origem": p.get("layout") or "generico",
+                "layout_deteccao": "automatico",
                 "nome_origem": nome_origem or "",
+                "nome_informado": p.get("nome_informado") or "",
+                "nome_extraido": p.get("nome_extraido") or "",
+                "nome_primeiro_extraido": p.get("nome_primeiro_extraido") or "",
+                "nome_associacao_status": p.get("nome_associacao_status") or "sem_referencia",
+                "nome_associacao_score": float(p.get("nome_associacao_score") or 0.0),
+                "nome_associacao_motivo": p.get("nome_associacao_motivo") or "",
                 "perfil_layout": perfil,
                 "periodo_inicio": p.get("periodo_inicio", ""),
                 "periodo_fim": p.get("periodo_fim", ""),
                 "competencia_ok": bool((((p.get("competencia") or "").strip() or (competencia_esperada or ""))) and (not competencia_esperada or (((p.get("competencia") or "").strip() or (competencia_esperada or "")) == competencia_esperada))),
-                "marcacoes": bool(p.get("marcacoes_encontradas")),
-                "marcacoes_encontradas": bool(p.get("marcacoes_encontradas")),
+                 "marcacoes": bool(p.get("marcacoes_encontradas")),
+                 "marcacoes_encontradas": bool(p.get("marcacoes_encontradas")),
+                 "marcacoes_visuais_identificadas": bool(p.get("marcacoes_visuais_identificadas")),
+                 "marcacoes_leitura_revisar": bool(p.get("marcacoes_leitura_revisar")),
                 "qtd_horarios": int(p.get("qtd_horarios") or 0),
+                "qtd_marcacoes_individuais": int(p.get("qtd_marcacoes_individuais") or 0),
+                "qtd_dias_completos": int(p.get("qtd_dias_completos") or 0),
+                "confianca_campos": {
+                    "nome": float(p.get("nome_confianca") or 0.0),
+                    "competencia": float(p.get("competencia_confianca") or 0.0),
+                    "marcacoes": float(p.get("marcacoes_confianca") or 0.0),
+                    "assinatura": float(p.get("assinatura_confianca") or 0.0),
+                },
+                "status_leitura": "REVISAR" if p.get("marcacoes_leitura_revisar") else "OK",
+                "dias_incompletos": list(p.get("dias_incompletos") or []),
+                "dias_repouso": list(p.get("dias_repouso") or []),
+                "marcacoes_detalhadas": p.get("marcacoes_detalhadas"),
                 "indicio_rasura_horario_britanico": bool(p.get("indicio_rasura_horario_britanico")),
                 "rasura_motivo": p.get("rasura_motivo") or "",
                 "assinatura": bool(p.get("assinatura")),
@@ -1761,6 +2513,14 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
                 "avisos": list(p.get("avisos", [])) + (["CompetÃªncia herdada do formulÃ¡rio por ausÃªncia no documento."] if (not (p.get("competencia") or "").strip() and competencia_esperada) else []),
                 "datado": True,
             }
+            confiancas = [
+                float(item["confianca_campos"].get("nome") or 0.0),
+                float(item["confianca_campos"].get("competencia") or 0.0),
+                float(item["confianca_campos"].get("marcacoes") or 0.0),
+                float(item["confianca_campos"].get("assinatura") or 0.0),
+            ]
+            confiancas_validas = [valor for valor in confiancas if valor > 0.0]
+            item["confianca_geral"] = round(sum(confiancas_validas) / len(confiancas_validas), 4) if confiancas_validas else 0.0
             colaboradores.append(item)
             atual = item
             print(f"[CARTAO] Colaborador adicionado ao resultado final: {nome}")
@@ -1779,6 +2539,7 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
             atual["paginas"] = sorted(set(atual.get("paginas", []) + [pagina]))
             atual["qtd_horarios"] = int(atual.get("qtd_horarios") or 0) + int(p.get("qtd_horarios") or 0)
             atual["marcacoes_encontradas"] = bool(atual["qtd_horarios"] >= 8 or atual.get("marcacoes_encontradas") or p.get("marcacoes_encontradas"))
+            _mesclar_evidencia_marcacoes(atual, p)
             if p.get("assinatura"):
                 atual["assinatura"] = True
                 atual["assinatura_tipo"] = p.get("assinatura_tipo") or atual.get("assinatura_tipo")
@@ -1869,7 +2630,8 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
             continue
         nome_ok = True
         comp_ok = bool((c.get("competencia") or "").strip() and c.get("competencia") != "-" and (not competencia_esperada or c.get("competencia") == competencia_esperada))
-        marc_ok = bool(c.get("marcacoes_encontradas") or c.get("marcacoes")) and (not bool(c.get("indicio_rasura_horario_britanico")))
+        marcacoes_revisar = bool(c.get("marcacoes_leitura_revisar"))
+        marc_ok = bool(c.get("marcacoes_encontradas") or c.get("marcacoes")) and (not bool(c.get("indicio_rasura_horario_britanico"))) and (not marcacoes_revisar)
         ass_ok = bool(c.get("assinatura"))
         score, status_item = _score_status_colaborador(nome_ok, comp_ok, marc_ok, ass_ok)
         c["competencia_ok"] = comp_ok
@@ -1880,7 +2642,17 @@ def consolidar_colaboradores_cartao_ponto(resultados_paginas, competencia_espera
             comp_ref = (competencia_esperada or "-").strip() or "-"
             c.setdefault("motivos", []).append(f"CompetÃªncia divergente/ausente (lida: {comp_lida} | esperada: {comp_ref})")
         if not marc_ok:
-            c.setdefault("motivos", []).append("MarcaÃ§Ãµes insuficientes")
+            if bool(c.get("marcacoes_visuais_identificadas") or int(c.get("qtd_marcacoes_individuais") or 0) > 0 or int(c.get("qtd_horarios") or 0) > 0):
+                c.setdefault("motivos", []).append("Marcações identificadas — necessário revisar a interpretação dos horários")
+            else:
+                c.setdefault("motivos", []).append("Marcações insuficientes")
+        c["marcacoes_status"] = (
+            "OK" if marc_ok else (
+                "REVISAR" if bool(c.get("marcacoes_visuais_identificadas") or int(c.get("qtd_marcacoes_individuais") or 0) > 0 or int(c.get("qtd_horarios") or 0) > 0)
+                else "PENDENTE"
+            )
+        )
+        c["status_leitura"] = "REVISAR" if c["marcacoes_status"] == "REVISAR" else "OK"
         if c.get("indicio_rasura_horario_britanico"):
             c.setdefault("motivos", []).append(c.get("rasura_motivo") or "IndÃ­cio de rasura por horÃ¡rio rÃ­gido.")
         if not ass_ok:
@@ -2035,26 +2807,160 @@ def mesclar_resultado_local_com_ia(resultado_local, resultado_ia):
     return col
 
 
-def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_leitura="auto"):
+def _consolidar_colaborador_informado(colaboradores, nome_informado):
+    """Agrupa as páginas de um arquivo associado manualmente a um colaborador."""
+    nome = normalizar_nome_colaborador(nome_informado)
+    if not nome or not colaboradores:
+        return colaboradores
+
+    base = None
+    for item in colaboradores:
+        item = dict(item)
+        item["nome"] = nome
+        item["colaborador"] = nome
+        item["nome_origem"] = "nome_informado"
+        if base is None:
+            base = item
+            continue
+
+        base["paginas"] = sorted(set((base.get("paginas") or []) + (item.get("paginas") or [])))
+        base["qtd_horarios"] = int(base.get("qtd_horarios") or 0) + int(item.get("qtd_horarios") or 0)
+        base["marcacoes_encontradas"] = bool(
+            base.get("marcacoes_encontradas") or base.get("marcacoes") or
+            item.get("marcacoes_encontradas") or item.get("marcacoes") or
+            int(base.get("qtd_horarios") or 0) >= 8
+        )
+        base["marcacoes"] = base["marcacoes_encontradas"]
+        _mesclar_evidencia_marcacoes(base, item)
+        if item.get("assinatura"):
+            base["assinatura"] = True
+            base["assinatura_tipo"] = item.get("assinatura_tipo") or base.get("assinatura_tipo")
+            base["assinatura_origem"] = item.get("assinatura_origem") or base.get("assinatura_origem")
+            base["assinatura_confianca"] = max(
+                float(base.get("assinatura_confianca") or 0.0),
+                float(item.get("assinatura_confianca") or 0.0),
+            )
+            base["assinatura_pagina"] = item.get("assinatura_pagina") or base.get("assinatura_pagina")
+        if (not base.get("competencia")) or base.get("competencia") == "-":
+            if item.get("competencia") and item.get("competencia") != "-":
+                base["competencia"] = item.get("competencia")
+        base["competencia_ok"] = bool(base.get("competencia_ok") or item.get("competencia_ok"))
+        base.setdefault("avisos", []).extend(item.get("avisos") or [])
+
+    if base is None:
+        return []
+    base["nome"] = nome
+    base["colaborador"] = nome
+    base["marcacoes"] = bool(base.get("marcacoes_encontradas") or base.get("marcacoes"))
+    marcacoes_revisar = bool(base.get("marcacoes_leitura_revisar"))
+    if marcacoes_revisar:
+        base["marcacoes_status"] = "REVISAR"
+    nome_ok = eh_nome_colaborador_valido(nome)
+    comp_ok = bool(base.get("competencia") and base.get("competencia") != "-" and base.get("competencia_ok", True))
+    ass_ok = bool(base.get("assinatura"))
+    score, status = _score_status_colaborador(nome_ok, comp_ok, base["marcacoes"] and not marcacoes_revisar, ass_ok)
+    base["competencia_ok"] = comp_ok
+    base["status"] = status
+    base["score"] = score
+    if marcacoes_revisar:
+        base.setdefault("motivos", []).append("Marcações identificadas — necessário revisar a interpretação dos horários")
+    return [base]
+
+
+def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_leitura="auto", usar_ia=False, usar_htr=True, nomes_esperados=None):
     print("\n[PONTO] ===== CARTAO PONTO =====")
+    inicio_total = time.perf_counter()
+    tempos = {}
     _log_openai_key_context()
     perfil_leitura = str(perfil_leitura or "auto").strip().lower()
+    # IA fica desligada por padrão. Só pode ser ativada explicitamente no
+    # ambiente quando houver créditos e acesso à API.
+    ia_explicitamente_habilitada = str(os.getenv("CARTAO_PONTO_USAR_IA", "0")).strip().lower() in {"1", "true", "sim", "yes"}
+    usar_ia = bool(usar_ia and ia_explicitamente_habilitada)
     if perfil_leitura not in {"auto", "duas_paginas", "pagina_unica", "layout_fixo"}:
         perfil_leitura = "auto"
+    nomes_esperados = [
+        normalizar_nome_colaborador(nome)
+        for nome in (nomes_esperados or [])
+        if eh_nome_referencia_colaborador_valido(nome)
+    ]
+    nome_informado = nomes_esperados[0] if len(nomes_esperados) == 1 else ""
+    nome_referencia_arquivo = _nome_candidato_do_arquivo(caminho_arquivo) if not nome_informado else ""
 
+    if nome_informado:
+        inicio = time.perf_counter()
+        erro_nome_arquivo = _validar_nome_associado_ao_arquivo(caminho_arquivo, nome_informado)
+        tempos["pre_validacao_nome_arquivo"] = round((time.perf_counter() - inicio) * 1000, 3)
+        if erro_nome_arquivo:
+            return _resultado_reprovado_nome_rapido(
+                caminho_arquivo,
+                nome_informado,
+                erro_nome_arquivo,
+                tempos,
+                "nome do arquivo incompatível com o colaborador informado",
+            )
+
+    inicio = time.perf_counter()
     ocr_doc = extrair_documento_inteligente(caminho_arquivo, tipo_documento="cartao_ponto", usar_ocr=True)
+    tempos["ocr_documento"] = round((time.perf_counter() - inicio) * 1000, 3)
     print(f"[PONTO] metodo_leitura={ocr_doc.get('metodo')} qualidade={ocr_doc.get('qualidade')}")
 
     paginas = [{"pagina": p.get("pagina"), "texto": p.get("texto", "")} for p in ocr_doc.get("paginas", [])]
     if not paginas:
-        return {
+        return _corrigir_payload_texto({
             "status": "Reprovado",
             "mensagem": "Falha no OCR do cartÃƒÂ£o ponto.",
             "sucesso": False,
             "colaboradores": [],
-        }
+            "diagnostico_tempo": {
+                "etapas_ms": {**tempos, "total": round((time.perf_counter() - inicio_total) * 1000, 3)},
+                "atalho_nome": False,
+                "ferramentas_executadas": ["ocr_documento"],
+                "ferramentas_puladas": ["layout", "renderizacao", "htr", "assinatura", "marcacoes", "ia"],
+            },
+        })
 
     texto_completo = "\n".join([p.get("texto", "") for p in paginas])
+
+    if nome_informado:
+        inicio = time.perf_counter()
+        nome_rapido = extrair_nome_colaborador_cartao(
+            texto=texto_completo,
+            linhas_ocr=[p.get("texto", "") for p in paginas],
+            nomes_esperados=[],
+            modo_estrito=False,
+        )
+        nome_rapido_valor = normalizar_nome_colaborador(nome_rapido.get("nome") or "")
+        # O OCR rápido pode capturar um rótulo da tabela (por exemplo,
+        # "SALÁRIO FAMÍLIA") ou uma linha manuscrita ainda parcial. Isso não
+        # deve gerar divergência antes da leitura visual completa da página.
+        origem_nome_rapido = str(nome_rapido.get("origem") or "").strip().lower()
+        if (
+            not _nome_tem_padrao_humano(nome_rapido_valor)
+            or origem_nome_rapido in {"ocr_linha", "ocr_campo_adjacente", "fallback_linha"}
+        ):
+            nome_rapido_valor = ""
+        associacao_rapida = _avaliar_associacao_nome(
+            nome_informado,
+            nome_rapido_valor,
+            confianca=float(nome_rapido.get("confianca") or 0.0),
+            primeiro_nome_extraido=_primeiro_nome_evidencia(nome_rapido_valor),
+        )
+        tempos["validacao_nome_nativo"] = round((time.perf_counter() - inicio) * 1000, 3)
+        if associacao_rapida.get("status") == "divergente":
+            mensagem = (
+                f"O nome informado '{nome_informado}' não corresponde ao nome identificado "
+                f"no documento ('{nome_rapido_valor}')."
+            )
+            tempos["total"] = round((time.perf_counter() - inicio_total) * 1000, 3)
+            return _resultado_reprovado_nome_rapido(
+                caminho_arquivo,
+                nome_informado,
+                mensagem,
+                tempos,
+                associacao_rapida.get("motivo") or "nome divergente no texto nativo",
+                ocr_doc=ocr_doc,
+            )
 
     auth_digital = detectar_autenticacao_digital(texto_completo)
     yolo_ok = yolo_disponivel()
@@ -2064,14 +2970,32 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
     print(f"[PONTO] paginas_alvo_yolo={sorted(paginas_alvo_yolo)[:25]} total={len(paginas_alvo_yolo)}")
     # YOLO agora e executado por regiao dentro do pipeline de pagina para evitar inferencia global cara.
     deteccoes_yolo = []
+    inicio = time.perf_counter()
     assinatura_global = detectar_rubrica_global_evidencias(caminho_arquivo)
+    tempos["assinatura_global"] = round((time.perf_counter() - inicio) * 1000, 3)
 
+    inicio = time.perf_counter()
     paginas_layout = processar_paginas_cartao_ponto_layout(
         caminho_arquivo,
         deteccoes_yolo=deteccoes_yolo,
         paginas_texto=paginas,
         render_imagem=False,
         paginas_assinatura_alvo=paginas_alvo_yolo,
+        usar_htr=usar_htr,
+    )
+    tempos["layout_ocr_visual"] = round((time.perf_counter() - inicio) * 1000, 3)
+    inicio = time.perf_counter()
+    qualidade_documento = avaliar_qualidade_arquivo_cartao_ponto(caminho_arquivo)
+    tempos["qualidade_arquivo"] = round((time.perf_counter() - inicio) * 1000, 3)
+    qualidade_por_pagina = {
+        int(p.get("pagina") or 0): p
+        for p in (qualidade_documento.get("paginas") or [])
+    }
+
+    print(
+        f"[PONTO] qualidade_arquivo={qualidade_documento.get('qualidade')} "
+        f"tipo={qualidade_documento.get('tipo')} "
+        f"ruim={qualidade_documento.get('qualidade_ruim')}"
     )
     usar_template_fixo = _nome_arquivo_eh_template_fixo(caminho_arquivo)
 
@@ -2085,28 +3009,81 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
     for p in paginas_layout:
         texto = p.get("texto_pagina", "") or ""
         texto_topo = p.get("texto_topo", "") or ""
+        # Recalcula a competência a partir do texto nativo da página antes
+        # de considerar o OCR visual. Isso evita que "19/02/2026" seja lido
+        # como competência 02/2026 quando o cabeçalho informa ABRIL/2026.
+        competencia_texto, _ = _extrair_competencia_manual_texto(texto)
+        if competencia_texto:
+            p["competencia"] = competencia_texto
         layout_generico = classificar_layout_cartao_ponto(texto or texto_topo, p.get("pagina"))
         if str(p.get("layout") or "").strip().lower() in {"desconhecido", "imagem_escaneada_generica"} and layout_generico != "desconhecido":
             p["layout"] = layout_generico
         nome_bruto = p.get("nome_colaborador") or ""
+        nome_info_parser = p.get("nome_info") or {}
+        # O parser de layout pode ter uma leitura estrutural muito mais forte
+        # que a segunda heurística genérica do serviço (ex.: matrícula_nome).
+        # Uma leitura humana válida com confiança alta é evidência final para
+        # esta etapa e não pode ser substituída por um fragmento como "R/".
+        nome_parser_info = _nome_parser_forte(nome_info_parser, nome_bruto)
+        nome_parser = nome_parser_info["nome"]
+        confianca_parser = nome_parser_info["confianca"]
+        origem_parser = nome_parser_info["origem"]
+        nome_parser_forte = nome_parser_info["forte"]
         layout_pag = str(p.get("layout") or "").strip().lower()
         modo_estrito_nome = (not usar_template_fixo) and layout_pag in {"desconhecido", "imagem_escaneada_generica", "manual_assinatura_diaria", "manual_verso"}
         texto_base_nome = f"{texto_topo}\n{texto}".strip() if modo_estrito_nome and texto_topo else texto
-        nome_result = extrair_nome_colaborador_cartao(
-            texto=texto_base_nome,
-            linhas_ocr=[
-                texto_topo,
-                texto,
-                p.get("nome_colaborador"),
-                p.get("competencia"),
-                p.get("assinatura_motivo"),
-            ],
-            # Nomes "esperados" vindos do parser podem vir poluidos; evita retroalimentar falso positivo.
-            nomes_esperados=[],
-            modo_estrito=modo_estrito_nome,
-        )
-        nome_generico = extrair_nome_por_ancoras_generico(f"{texto_topo}\n{texto}", layout_pag or layout_generico)
-        if (not nome_result.get("nome")) and nome_generico.get("nome"):
+        if nome_parser_forte:
+            nome_result = {
+                "nome": nome_parser,
+                "nome_encontrado": True,
+                "confianca": confianca_parser,
+                "origem": origem_parser,
+                "ancora": "parser_layout_preservado",
+            }
+        else:
+            nome_result = extrair_nome_colaborador_cartao(
+                texto=texto_base_nome,
+                linhas_ocr=[
+                    texto_topo,
+                    texto,
+                    p.get("nome_colaborador"),
+                    p.get("competencia"),
+                    p.get("assinatura_motivo"),
+                ],
+                # Nomes "esperados" vindos do parser podem vir poluidos; evita retroalimentar falso positivo.
+                nomes_esperados=[],
+                modo_estrito=modo_estrito_nome,
+            )
+        # Para formulários manuais/escaneados, repete a leitura do nome em
+        # 350 dpi usando somente o campo manuscrito. A leitura regional de
+        # 200 dpi é suficiente para tabelas, mas pode produzir falsos nomes
+        # impressos (por exemplo, "LOCAL DO TRABALHO").
+        layout_htr = layout_pag or layout_generico
+        if (not nome_parser_forte) and usar_htr and layout_htr in {"manual_frente", "manual_frente_verso", "manual_verso", "manual_assinatura_diaria", "desconhecido", "imagem_escaneada_generica"}:
+            try:
+                htr_visual = extrair_nome_manual_visual(
+                    caminho_arquivo,
+                    int(p.get("pagina") or 0),
+                    # Mantém a leitura manuscrita bruta para comparar com o
+                    # nome informado; não permite que o HTR substitua uma
+                    # leitura divergente pelo nome esperado.
+                    nomes_esperados=None,
+                )
+                htr_nome_visual = normalizar_nome_colaborador(htr_visual.get("nome") or "")
+                if eh_nome_colaborador_valido(htr_nome_visual) and (not _nome_parece_artefato_template(htr_nome_visual)):
+                    nome_result = {
+                        "nome": htr_nome_visual,
+                        "nome_encontrado": True,
+                        "confianca": float(htr_visual.get("confianca") or 0.0),
+                        "origem": htr_visual.get("origem") or "htr_local",
+                        "diagnostico_htr": htr_visual.get("diagnostico_htr") or htr_modelo_info(),
+                    }
+                    p["nome_htr"] = htr_nome_visual
+                    p["diagnostico_htr"] = nome_result["diagnostico_htr"]
+            except Exception as exc:
+                print(f"[PONTO] HTR visual do nome indisponivel na pagina {p.get('pagina')}: {exc}")
+        nome_generico = extrair_nome_por_ancoras_generico(f"{texto_topo}\n{texto}", layout_pag or layout_generico) if not nome_parser_forte else {}
+        if (not nome_parser_forte) and (not nome_result.get("nome")) and nome_generico.get("nome"):
             nome_result = {
                 "nome": nome_generico.get("nome"),
                 "nome_encontrado": True,
@@ -2114,6 +3091,37 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
                 "origem": nome_generico.get("origem") or "ancora_generica",
                 "ancora": "generico",
             }
+
+        # Quando o nome foi informado separadamente, a página inteira é a
+        # referência para confirmar a associação. Isto cobre cartões em que o
+        # OCR perde o rótulo "EMPREGADO", mas mantém a linha manuscrita, como
+        # "acto de ampor Alwr" para "Victor de Campos Alves". O nome digitado
+        # só é aceito quando existe uma linha real com similaridade suficiente;
+        # ele nunca é usado sozinho para mascarar um PDF de outra pessoa.
+        if nome_informado:
+            texto_evidencia_nome = "\n".join(
+                [
+                    texto_topo,
+                    texto,
+                    p.get("nome_htr") or "",
+                    p.get("nome_paddle") or "",
+                ]
+            )
+            linha_evidencia_nome, score_evidencia_nome, _ = _encontrar_nome_completo_por_similaridade(
+                texto_evidencia_nome,
+                nome_informado,
+            )
+            if linha_evidencia_nome and score_evidencia_nome >= 0.58:
+                nome_result = {
+                    "nome": nome_informado,
+                    "nome_encontrado": True,
+                    "confianca": min(0.90, max(0.68, score_evidencia_nome)),
+                    "origem": "nome_informado_com_evidencia_linha",
+                    "ancora": "pagina_inteira",
+                }
+                p["nome_evidencia_linha"] = linha_evidencia_nome
+                p["nome_evidencia_score"] = round(score_evidencia_nome, 4)
+
         # Em modo estrito, nÃ£o usa fallback de nome bruto para evitar "Empregador/RazÃ£o Social".
         if modo_estrito_nome:
             nome_norm = normalizar_nome_colaborador(nome_result.get("nome") or "")
@@ -2156,6 +3164,82 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
                 nome_result["confianca"] = max(float(nome_result.get("confianca") or 0.0), float(esp.get("confianca") or 0.0))
                 if not (p.get("competencia") or "").strip() and (esp.get("competencia") or "").strip():
                     p["competencia"] = esp.get("competencia")
+
+        # Em arquivo único, o nome original do arquivo é apenas uma
+        # referência auxiliar. Só o usamos para recuperar o nome quando o
+        # OCR encontra o primeiro nome com similaridade forte. Isso corrige
+        # casos como "iistiano" -> "Cristiano" sem aceitar cegamente o nome
+        # do arquivo nem manter um falso positivo como "Ordinance De Gaulle".
+        if nome_referencia_arquivo:
+            evidencia_nome_completo, score_nome_completo, linha_nome_completa = _encontrar_nome_completo_por_similaridade(
+                f"{texto_topo}\n{texto}\n{p.get('nome_htr') or ''}\n{p.get('nome_paddle') or ''}",
+                nome_referencia_arquivo,
+            )
+            evidencia_primeiro_nome = _encontrar_primeiro_nome_por_similaridade(
+                f"{texto_topo}\n{texto}\n{p.get('nome_htr') or ''}\n{p.get('nome_paddle') or ''}",
+                nome_referencia_arquivo,
+            )
+            primeiro_atual = _primeiro_nome_evidencia(nome_norm)
+            score_atual = SequenceMatcher(
+                None,
+                _nome_norm(_primeiro_nome_evidencia(nome_referencia_arquivo)),
+                _nome_norm(primeiro_atual),
+            ).ratio() if primeiro_atual else 0.0
+            # A linha completa conserva mais evidência do manuscrito que o
+            # primeiro token isolado, sem aceitar o nome do arquivo sozinho.
+            if evidencia_nome_completo and score_nome_completo >= 0.58 and (not nome_valido or score_nome_completo > score_atual):
+                nome_norm = nome_referencia_arquivo
+                nome_valido = True
+                nome_result["origem"] = "nome_referencia_arquivo_com_evidencia_linha"
+                nome_result["confianca"] = max(float(nome_result.get("confianca") or 0.0), min(0.90, score_nome_completo))
+                p["nome_evidencia_linha"] = linha_nome_completa
+                p["nome_evidencia_score"] = round(score_nome_completo, 4)
+            if evidencia_primeiro_nome and (not nome_valido or score_atual < 0.80):
+                nome_norm = nome_referencia_arquivo
+                nome_valido = True
+                nome_result["origem"] = "nome_referencia_arquivo_com_evidencia"
+                nome_result["confianca"] = max(float(nome_result.get("confianca") or 0.0), 0.82)
+        # Preserve a evidência extraída antes de aplicar o nome informado na
+        # tela. Sem esta etapa, um PDF de outro colaborador era aprovado porque
+        # o nome digitado substituía silenciosamente o resultado do OCR/HTR.
+        nome_extraido = nome_norm if nome_valido else ""
+        nome_extraido_confianca = float(nome_result.get("confianca") or 0.0)
+        nome_extraido_origem = str(nome_result.get("origem") or "")
+        diagnostico_nome = nome_result.get("diagnostico_htr") or p.get("diagnostico_htr") or {}
+        resultado_htr = diagnostico_nome.get("resultado_htr") if isinstance(diagnostico_nome, dict) else {}
+        primeiro_nome_extraido = _primeiro_nome_evidencia(
+            nome_extraido
+            or nome_result.get("nome")
+            or (resultado_htr or {}).get("texto")
+            or p.get("nome_htr")
+            or p.get("nome_paddle")
+        )
+        nome_extraido_parcial = _nome_leitura_parcial(
+            nome_result,
+            p,
+            nome_esperado=nome_informado,
+        ) if nome_informado else False
+        nome_associacao = _avaliar_associacao_nome(
+            nome_informado,
+            nome_extraido,
+            confianca=nome_extraido_confianca,
+            parcial=nome_extraido_parcial,
+            primeiro_nome_extraido=primeiro_nome_extraido,
+        ) if nome_informado else {"status": "sem_referencia", "score": 0.0, "motivo": "nome não informado"}
+        p["nome_informado"] = nome_informado
+        p["nome_extraido"] = nome_extraido
+        p["nome_primeiro_extraido"] = primeiro_nome_extraido
+        p["nome_extraido_confianca"] = nome_extraido_confianca
+        p["nome_extraido_origem"] = nome_extraido_origem
+        p["nome_associacao"] = nome_associacao
+
+        # No modo de documentos separados, o nome informado é usado para
+        # consolidar/exibir o colaborador, mas somente após a comparação acima.
+        if nome_informado:
+            nome_norm = nome_informado
+            nome_valido = True
+            nome_result["origem"] = "nome_informado"
+            nome_result["confianca"] = 1.0
         assinatura_result = {
             "assinatura": bool(p.get("assinatura")),
             "assinatura_tipo": p.get("assinatura_tipo") or "ausente",
@@ -2194,6 +3278,8 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
 
         # Fallback visual por página para layouts genéricos quando OCR local falhar.
         chamar_vision_pagina = (
+            usar_ia
+            and
             _api_key_disponivel("OPENAI_API_KEY")
             and (not nome_valido)
             and (layout_pag in {"manual_frente", "desconhecido", "digital_tabela_nome", "folha_funcion", "espelho_digital_colaborador"} or layout_generico in {"manual_frente", "desconhecido", "digital_tabela_nome", "folha_funcion", "espelho_digital_colaborador"})
@@ -2222,6 +3308,51 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
                     p["assinatura_confianca"] = max(float(p.get("assinatura_confianca") or 0.0), float(vres.get("confianca") or 0.0))
                 if bool(vres.get("marcacoes_encontradas")):
                     p["marcacoes_encontradas"] = True
+
+        # Gate final: nenhuma palavra de tabela ou nome incompatível com o
+        # arquivo pode virar colaborador aprovado por fallback de OCR/IA.
+        # Uma linha isolada encontrada apenas por proximidade de campos ainda
+        # é evidência parcial; sem nome informado ou nome no arquivo, ela deve
+        # ser revisada/reprovada em vez de virar um colaborador falso.
+        origem_nome_final = str(nome_result.get("origem") or "").strip().lower()
+        confianca_nome_final = float(nome_result.get("confianca") or 0.0)
+        if (
+            not nome_informado
+            and not nome_referencia_arquivo
+            and origem_nome_final in {"ocr_campo_adjacente", "ocr_linha", "fallback_linha"}
+            and confianca_nome_final < 0.84
+        ):
+            nome_valido = False
+            nome_norm = ""
+            nome_leitura_bloqueada = True
+        else:
+            nome_leitura_bloqueada = False
+        if (not nome_informado) and (not nome_valido) and (
+            str(nome_norm or "").strip()
+            or str(nome_result.get("nome") or "").strip()
+            or str(nome_bruto or "").strip()
+        ):
+            nome_leitura_bloqueada = True
+            nome_norm = ""
+        if (not nome_informado) and nome_valido and not _nome_tem_padrao_humano(nome_norm):
+            nome_valido = False
+            nome_norm = ""
+            nome_leitura_bloqueada = True
+        if (not nome_informado) and nome_valido and nome_referencia_arquivo:
+            primeiro_ref = _nome_norm(_primeiro_nome_evidencia(nome_referencia_arquivo))
+            primeiro_lido = _nome_norm(_primeiro_nome_evidencia(nome_norm))
+            score_nome_arquivo = SequenceMatcher(None, primeiro_ref, primeiro_lido).ratio() if primeiro_lido else 0.0
+            if score_nome_arquivo < 0.80:
+                nome_valido = False
+                nome_norm = ""
+                nome_leitura_bloqueada = True
+        p["nome_leitura_bloqueada"] = nome_leitura_bloqueada
+        qualidade_pagina = qualidade_por_pagina.get(int(p.get("pagina") or 0), {})
+        nome_parcial = _nome_leitura_parcial(nome_result, p, nome_esperado=nome_informado)
+        p["nome_origem"] = nome_result.get("origem") or p.get("nome_origem") or ""
+        p["nome_confianca"] = float(nome_result.get("confianca") or 0.0)
+        p["nome_leitura_parcial"] = bool(nome_parcial)
+        p["qualidade_pagina"] = qualidade_pagina
         print(f"[CARTAO][P{p.get('pagina')}] Nome extraÃ­do bruto: {nome_bruto}")
         print(f"[CARTAO][P{p.get('pagina')}] Nome normalizado: {nome_norm}")
         print(f"[CARTAO][P{p.get('pagina')}] Nome vÃ¡lido: {nome_valido}")
@@ -2231,16 +3362,44 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
             "pagina": p.get("pagina"),
             "tipo_pagina": tipo_pagina,
             "layout": p.get("layout"),
+            "modelo_id": p.get("modelo_id"),
+            "modelo_nome": p.get("modelo_nome"),
+            "modelo_confianca": p.get("modelo_confianca"),
+            "modelo_evidencias": p.get("modelo_evidencias") or [],
             "nome": nome_norm if nome_valido else "",
             "nome_bruto": nome_bruto,
             "nome_encontrado": bool(nome_valido),
+            "nome_informado": p.get("nome_informado") or "",
+            "nome_extraido": p.get("nome_extraido") or "",
+            "nome_primeiro_extraido": p.get("nome_primeiro_extraido") or "",
+            "nome_extraido_confianca": float(p.get("nome_extraido_confianca") or 0.0),
+            "nome_extraido_origem": p.get("nome_extraido_origem") or "",
+            "nome_leitura_bloqueada": bool(p.get("nome_leitura_bloqueada")),
+            "nome_associacao_status": (p.get("nome_associacao") or {}).get("status") or "sem_referencia",
+            "nome_associacao_score": float((p.get("nome_associacao") or {}).get("score") or 0.0),
+            "nome_associacao_motivo": (p.get("nome_associacao") or {}).get("motivo") or "",
             "nome_origem": nome_result.get("origem"),
             "nome_confianca": float(nome_result.get("confianca") or 0.0),
+            "competencia_confianca": float((p.get("competencia_info") or {}).get("confianca") or 0.0),
+            "marcacoes_confianca": float((p.get("marcacoes_info") or {}).get("confianca") or 0.0),
+            "metodos_ocr": list(p.get("metodos_ocr") or []),
+            "htr_utilizado": "htr_local" in list(p.get("metodos_ocr") or []),
+            "nome_leitura_parcial": bool(nome_parcial),
+            "qualidade_pagina": qualidade_pagina,
             "competencia": p.get("competencia") or "",
             "periodo_inicio": p.get("periodo_inicio", ""),
             "periodo_fim": p.get("periodo_fim", ""),
             "marcacoes_encontradas": bool(p.get("marcacoes_encontradas")),
+            "marcacoes_visuais_identificadas": bool(p.get("marcacoes_visuais_identificadas")),
+            "marcacoes_leitura_revisar": bool(p.get("marcacoes_leitura_revisar")),
             "qtd_horarios": int(p.get("qtd_horarios") or 0),
+            "qtd_marcacoes_individuais": int(p.get("qtd_marcacoes_individuais") or 0),
+            "qtd_dias_completos": int(p.get("qtd_dias_completos") or 0),
+            "layout_deteccao": "automatico",
+            "dias_incompletos": list(p.get("dias_incompletos") or []),
+            "dias_repouso": list(p.get("dias_repouso") or []),
+            "marcacoes_detalhadas": p.get("marcacoes_detalhadas"),
+            "qtd_horarios_distintos": int((p.get("marcacoes_info") or {}).get("qtd_horarios_distintos") or 0),
             "indicio_rasura_horario_britanico": bool((p.get("marcacoes_info") or {}).get("indicio_rasura_horario_britanico")),
             "rasura_motivo": str((p.get("marcacoes_info") or {}).get("rasura_motivo") or ""),
             "assinatura": bool(p.get("assinatura")),
@@ -2274,12 +3433,27 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
             if pagina_num % 2 == 0 and tipo_pagina == "pagina_com_nome":
                 rp["tipo_pagina"] = "verso_continuacao" if bool(rp.get("assinatura")) else "pagina_assinatura_sem_nome"
 
+    # A ausência do nome em uma folha de verso é esperada: o nome deve ser
+    # herdado da folha anterior. Só uma folha de frente sem nome deve bloquear
+    # o documento por falha de leitura.
+    nome_confirmado_anterior = False
+    for rp in sorted(resultados_paginas, key=lambda x: int(x.get("pagina") or 0)):
+        if rp.get("tipo_pagina") == "verso_continuacao" and nome_confirmado_anterior:
+            rp["nome_leitura_bloqueada"] = False
+        if str(rp.get("nome") or "").strip():
+            nome_confirmado_anterior = True
+
     # Fallback de recuperaÃ§Ã£o:
     # quando nenhum nome vÃ¡lido foi obtido no modo estrito, refaz somente pÃ¡ginas Ã­mpares
     # aceitando o nome bruto extraÃ­do pelo parser de layout (caso comum em PDF escaneado
     # onde pÃ¡gina Ãºnica funciona melhor que lote completo).
     if (not template_ruidoso) and (not any(bool((rp.get("nome") or "").strip()) for rp in resultados_paginas)):
         for rp in resultados_paginas:
+            if rp.get("nome_leitura_bloqueada"):
+                # O gate final já concluiu que a leitura é um cabeçalho,
+                # totalização ou nome incompatível. Não reintroduzir o mesmo
+                # texto por meio do fallback emergencial.
+                continue
             pg = int(rp.get("pagina") or 0)
             if modo_aplicado == "duas_paginas" and pg % 2 == 0:
                 continue
@@ -2321,15 +3495,18 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
     manual_detectado = detectar_cartao_manual_escaneado(resultados_paginas, ocr_doc)
     sem_nomes_validos = not any(eh_nome_colaborador_valido((c or {}).get("nome", "")) for c in (colaboradores or []))
     nomes_suspeitos_local = _tem_nome_suspeito_local(colaboradores)
-    forcar_vision_por_falha = (sem_nomes_validos or nomes_suspeitos_local) and len(resultados_paginas or []) >= 4
-    openai_ok = _api_key_disponivel("OPENAI_API_KEY")
+    # Se a integração de visão for habilitada no futuro, também deve atender
+    # PDFs de página única com nome ausente/suspeito. Isto não ativa IA: o
+    # gate ``usar_ia`` e a variável CARTAO_PONTO_USAR_IA continuam obrigatórios.
+    forcar_vision_por_falha = bool(sem_nomes_validos or nomes_suspeitos_local)
+    openai_ok = bool(usar_ia and _api_key_disponivel("OPENAI_API_KEY"))
     print(
         f"[OPENAI VISION] manual_detectado={manual_detectado} forcar={forcar_vision_por_falha} "
         f"nomes_suspeitos_local={nomes_suspeitos_local} openai_key={openai_ok}"
     )
     if (manual_detectado or forcar_vision_por_falha) and openai_ok:
         if forcar_vision_por_falha and (not manual_detectado):
-            print("[OPENAI VISION] fallback forçado: sem nomes válidos em PDF multipágina.")
+            print("[OPENAI VISION] fallback forçado: nome ausente ou suspeito no OCR local.")
         precisa_vision = (not colaboradores) or _colaboradores_suspeitos_ou_poucos(colaboradores, resultados_paginas) or forcar_vision_por_falha
         print(f"[OPENAI VISION] precisa_vision={precisa_vision} colaboradores_local={len(colaboradores or [])}")
         if precisa_vision:
@@ -2392,9 +3569,9 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
     # Fallback IA condicionado Ã s chaves disponÃ­veis.
     chamar_ia, _motivo_ia_local = deve_chamar_ia_cartao_ponto(resultado_local)
     gemini_disponivel = False
-    openai_disponivel = _api_key_disponivel("OPENAI_API_KEY")
+    openai_disponivel = bool(usar_ia and _api_key_disponivel("OPENAI_API_KEY"))
     ia_disponivel = openai_disponivel
-    chamar_ia = bool(chamar_ia and ia_disponivel)
+    chamar_ia = bool(chamar_ia and ia_disponivel and usar_ia)
     if not ia_disponivel:
         motivo_ia = "fallback_ia_sem_api_key"
     elif chamar_ia:
@@ -2513,7 +3690,7 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
 
     # Fallback OpenAI para cartÃ£o ponto:
     # dispara quando OCR/fallback Gemini nÃ£o encontrou colaborador vÃ¡lido.
-    if not colaboradores and openai_disponivel:
+    if not colaboradores and openai_disponivel and usar_ia:
         resp_openai = extrair_cartao_ponto_openai_pdf(
             caminho_arquivo,
             competencia_esperada=competencia_esperada,
@@ -2534,6 +3711,112 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
             motivo_ia = f"openai_fallback:{resp_openai.get('motivo')}"
         elif motivo_ia in {"fallback_ia_habilitado", "fallback_ia_nao_necessario"}:
             motivo_ia = f"openai_fallback_sem_resultado:{resp_openai.get('motivo')}"
+
+    if nome_informado:
+        colaboradores = _consolidar_colaborador_informado(colaboradores, nome_informado)
+
+    auth_digital = aplicar_validacao_facial_assinatura_digital(
+        colaboradores,
+        auth_digital,
+        caminho_arquivo,
+    )
+
+    erros_nome_associacao = []
+    avisos_nome_associacao = []
+    erros_nome_leitura = []
+    if (not nome_informado) and any(bool(p.get("nome_leitura_bloqueada")) for p in resultados_paginas):
+        erro_leitura = (
+            "Não foi possível ler ou confirmar o nome do colaborador neste arquivo. "
+            "Envie uma imagem mais legível ou verifique o cartão ponto."
+        )
+        erros_nome_leitura.append(erro_leitura)
+        # Sem nome confirmado, não exponha nem persista um colaborador criado
+        # a partir de uma hipótese do OCR/visão.
+        colaboradores = []
+    if nome_informado:
+        evidencias_nome = [
+            p for p in resultados_paginas
+            if str(p.get("nome_associacao_status") or "") in {"confirmado", "divergente", "inconclusivo"}
+        ]
+        divergencias_nome = [
+            p for p in evidencias_nome
+            if p.get("nome_associacao_status") == "divergente"
+        ]
+        confirmacoes_nome = [
+            p for p in evidencias_nome
+            if p.get("nome_associacao_status") == "confirmado"
+        ]
+        if divergencias_nome:
+            nome_lido = str(divergencias_nome[0].get("nome_extraido") or "não identificado").strip()
+            erro_nome = (
+                f"O nome informado '{nome_informado}' não corresponde ao nome identificado "
+                f"no cartão ponto ('{nome_lido}'). Verifique o colaborador e o arquivo enviado."
+            )
+            erros_nome_associacao.append(erro_nome)
+            avisos_nome_associacao.append(erro_nome)
+        elif not confirmacoes_nome:
+            erro_nome = (
+                f"Não foi possível confirmar o nome manuscrito '{nome_informado}' no cartão ponto. "
+                "Envie uma imagem mais legível."
+            )
+            erros_nome_associacao.append(erro_nome)
+            avisos_nome_associacao.append(erro_nome)
+
+    paginas_nome_parcial = [
+        int(p.get("pagina") or 0)
+        for p in resultados_paginas
+        if bool(p.get("nome_leitura_parcial"))
+    ]
+    avisos_qualidade = []
+    erros_qualidade = []
+    tipo_arquivo = qualidade_documento.get("tipo") or "indeterminado"
+    tipo_visual = tipo_arquivo in {"foto", "escaneado", "misto_escaneado"}
+    # Uma folha escaneada pode ocupar pouca área da página porque contém dois
+    # cartões pequenos. Se o parser encontrou nome forte, competência e
+    # evidência visual de marcações/assinatura, não reprovar por área/foto.
+    evidencias_legiveis = [
+        rp for rp in resultados_paginas
+        if str(rp.get("nome") or "").strip()
+        and float(rp.get("nome_confianca") or 0.0) >= 0.85
+        and str(rp.get("competencia") or "").strip()
+        and bool(rp.get("marcacoes_encontradas") or rp.get("marcacoes_visuais_identificadas") or rp.get("assinatura"))
+    ]
+    if evidencias_legiveis and not paginas_nome_parcial:
+        qualidade_documento["qualidade_ruim"] = False
+        qualidade_documento["qualidade_legibilidade_nome_ruim"] = False
+        qualidade_documento["paginas_ruins"] = []
+        for pagina in qualidade_documento.get("paginas") or []:
+            pagina["qualidade_ruim"] = False
+    # Uma imagem pode ter DPI e contraste aceitáveis, mas ainda assim não
+    # permitir confirmar um nome manuscrito. Para esse caso, a legibilidade
+    # do campo do colaborador passa a ser o critério decisivo.
+    if tipo_visual and paginas_nome_parcial:
+        qualidade_documento["qualidade_ruim"] = True
+        qualidade_documento["qualidade_legibilidade_nome_ruim"] = True
+        motivo_nome = "nome manuscrito parcialmente reconhecido no arquivo visual"
+        if motivo_nome not in (qualidade_documento.get("motivos") or []):
+            qualidade_documento.setdefault("motivos", []).append(motivo_nome)
+
+    if qualidade_documento.get("qualidade_ruim"):
+        # Os detalhes técnicos permanecem em `qualidade_documento` para
+        # diagnóstico interno, mas não devem poluir o retorno ao usuário.
+        aviso = "Qualidade do arquivo está ruim, envie a imagem novamente."
+        avisos_qualidade.append(aviso)
+        if paginas_nome_parcial:
+            erro = "Qualidade do arquivo está ruim, envie a imagem novamente."
+            erros_qualidade.append(erro)
+            for colaborador in colaboradores:
+                colaborador.setdefault("motivos", []).append("Nome parcialmente identificado em arquivo com qualidade ruim.")
+
+    for aviso in avisos_qualidade:
+        if aviso not in avisos_globais:
+            avisos_globais.append(aviso)
+    for aviso in avisos_nome_associacao:
+        if aviso not in avisos_globais:
+            avisos_globais.append(aviso)
+    for aviso in erros_nome_leitura:
+        if aviso not in avisos_globais:
+            avisos_globais.append(aviso)
 
     try:
         aprender_documento(
@@ -2556,13 +3839,42 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
         status_final = "Reprovado"
     elif regras.get("status") == "Parcial" and status_final == "Aprovado":
         status_final = "Parcial"
+    if erros_qualidade:
+        status_final = "Reprovado"
+    if erros_nome_associacao:
+        status_final = "Reprovado"
+    if erros_nome_leitura:
+        status_final = "Reprovado"
 
     print(f"[CARTAO] Status final: {status_final}")
     avisos_regras = regras.get("avisos", []) or []
+    mensagem_base = (
+        "Arquivo reprovado por qualidade insuficiente para confirmar o nome."
+        if erros_qualidade
+        else f"{len(colaboradores)} colaborador(es) com nome válido processado(s)."
+    )
+    # A interface apresenta uma única mensagem no topo. Os avisos continuam
+    # no payload interno para auditoria, mas não precisam aparecer em uma
+    # segunda caixa repetindo a mesma informação.
+    mensagens_mensagem = list(dict.fromkeys([
+        *(erros_nome_associacao or []),
+        *(erros_nome_leitura or []),
+        *(erros_qualidade or []),
+        *(avisos_qualidade or []),
+    ]))
+    mensagem_principal = mensagens_mensagem[0] if mensagens_mensagem else mensagem_base
+    erros_regras = list(regras.get("erros", []) or [])
+    if erros_nome_associacao or erros_nome_leitura:
+        # A divergência do nome já explica a reprovação; não repetir o aviso
+        # genérico de ausência de colaborador quando o OCR encontrou outro.
+        erros_regras = [
+            erro for erro in erros_regras
+            if "nenhum colaborador encontrado" not in str(erro).lower()
+        ]
     resultado = {
         "arquivo": caminho_arquivo,
         "status": status_final,
-        "mensagem": f"{len(colaboradores)} colaborador(es) com nome vÃ¡lido processado(s).",
+        "mensagem": mensagem_principal,
         "sucesso": True,
         "assinaturas": montar_resumo_assinaturas(colaboradores),
         "colaboradores": colaboradores,
@@ -2571,11 +3883,39 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
                 "pagina": p.get("pagina"),
                 "tipo_pagina": p.get("tipo_pagina"),
                 "layout": p.get("layout"),
+                "modelo_id": p.get("modelo_id"),
+                "modelo_nome": p.get("modelo_nome"),
+                "modelo_confianca": p.get("modelo_confianca"),
+                "modelo_evidencias": p.get("modelo_evidencias") or [],
                 "nome_colaborador": p.get("nome"),
                 "nome_encontrado": p.get("nome_encontrado"),
+                "nome_informado": p.get("nome_informado"),
+                "nome_extraido": p.get("nome_extraido"),
+                "nome_primeiro_extraido": p.get("nome_primeiro_extraido"),
+                "nome_extraido_confianca": p.get("nome_extraido_confianca"),
+                "nome_extraido_origem": p.get("nome_extraido_origem"),
+                "nome_associacao_status": p.get("nome_associacao_status"),
+                "nome_associacao_score": p.get("nome_associacao_score"),
+                "nome_associacao_motivo": p.get("nome_associacao_motivo"),
+                "nome_htr": p.get("nome_htr"),
+                "nome_paddle": p.get("nome_paddle"),
+                 "diagnostico_htr": p.get("diagnostico_htr"),
+                 "metodos_ocr": p.get("metodos_ocr") or [],
+                "nome_leitura_parcial": p.get("nome_leitura_parcial"),
+                "nome_leitura_bloqueada": p.get("nome_leitura_bloqueada"),
+                "qualidade_pagina": p.get("qualidade_pagina"),
                 "competencia": p.get("competencia"),
                 "marcacoes_encontradas": p.get("marcacoes_encontradas"),
+                "marcacoes_visuais_identificadas": p.get("marcacoes_visuais_identificadas"),
+                "marcacoes_leitura_revisar": p.get("marcacoes_leitura_revisar"),
+                "marcacoes_status": p.get("marcacoes_status"),
                 "qtd_horarios": p.get("qtd_horarios"),
+                "qtd_marcacoes_individuais": p.get("qtd_marcacoes_individuais"),
+                "qtd_dias_completos": p.get("qtd_dias_completos"),
+                "dias_incompletos": p.get("dias_incompletos") or [],
+                "dias_repouso": p.get("dias_repouso") or [],
+                "marcacoes_detalhadas": p.get("marcacoes_detalhadas"),
+                "qtd_horarios_distintos": (p.get("marcacoes_info") or {}).get("qtd_horarios_distintos"),
                 "assinatura": p.get("assinatura"),
                 "assinatura_tipo": p.get("assinatura_tipo"),
                 "assinatura_origem": p.get("assinatura_origem"),
@@ -2597,13 +3937,37 @@ def processar_cartao_ponto(caminho_arquivo, competencia_esperada=None, perfil_le
             "qualidade": ocr_doc.get("qualidade"),
             "paginas": [{"pagina": p.get("pagina"), "metodo": p.get("metodo"), "qualidade": p.get("qualidade")} for p in ocr_doc.get("paginas", [])],
         },
+        "modelos_ocr": sorted({
+            str(modelo)
+            for pagina in resultados_paginas
+            for modelo in (pagina.get("metodos_ocr") or [])
+            if str(modelo).strip()
+        }),
         "autenticacao_digital": auth_digital,
         "assinatura_global": assinatura_global,
+        "htr": {
+            "habilitado": bool(usar_htr),
+            "modelo": htr_modelo_info().get("modelo"),
+            "disponivel": htr_modelo_info().get("disponivel"),
+            "carregado": htr_modelo_info().get("carregado"),
+            "device": htr_modelo_info().get("device"),
+            "paginas_com_htr": sum(1 for p in paginas_layout if str(p.get("nome_htr") or "").strip()),
+            "colaboradores_com_htr": sum(1 for c in colaboradores if str(c.get("origem") or "").lower() == "htr_local"),
+        },
+        "qualidade_documento": qualidade_documento,
         "ia_fallback": chamar_ia,
         "ia_motivo": motivo_ia,
-        "erros": regras.get("erros", []),
-        "avisos": avisos_regras,
+        "erros": erros_regras + erros_nome_associacao + erros_nome_leitura + erros_qualidade,
+        "avisos": avisos_regras + avisos_nome_associacao + avisos_qualidade,
         "avisos_globais": avisos_globais,
+        "diagnostico_tempo": {
+            "etapas_ms": {**tempos, "total": round((time.perf_counter() - inicio_total) * 1000, 3)},
+            "atalho_nome": False,
+            "ferramentas_executadas": ["pdf_texto_nativo", "ocr_documento", "assinatura_global", "layout_ocr_visual", "qualidade_arquivo"]
+            + (["htr"] if usar_htr else [])
+            + (["ia"] if chamar_ia else []),
+            "ferramentas_puladas": [],
+        },
     }
     return _corrigir_payload_texto(resultado)
 
@@ -2621,13 +3985,37 @@ def processar_pdf_cartao_ponto_parallel(caminho_pdf, max_workers=None):
     )
 
 
-def processar_cartao_ponto_multiplos(caminhos_arquivos, competencia_esperada=None):
+def processar_cartao_ponto_multiplos(caminhos_arquivos, competencia_esperada=None, nomes_por_arquivo=None):
     resultados = []
-    for caminho in (caminhos_arquivos or []):
+    erros_associacao = []
+    erros_nome_associacao = []
+    avisos_associacao = []
+    for indice, caminho in enumerate(caminhos_arquivos or []):
         if not caminho:
             continue
         try:
-            resultados.append(processar_cartao_ponto(caminho, competencia_esperada=competencia_esperada))
+            nome = ""
+            if isinstance(nomes_por_arquivo, list) and indice < len(nomes_por_arquivo):
+                nome = str(nomes_por_arquivo[indice] or "").strip()
+            erro_associacao = _validar_nome_associado_ao_arquivo(caminho, nome)
+            if erro_associacao:
+                erros_associacao.append(erro_associacao)
+                avisos_associacao.append(erro_associacao)
+                resultados.append({
+                    "status": "Reprovado",
+                    "sucesso": False,
+                    "mensagem": erro_associacao,
+                    "arquivo": caminho,
+                    "colaboradores": [],
+                    "erros": [erro_associacao],
+                    "avisos_globais": [erro_associacao],
+                })
+                continue
+            resultados.append(processar_cartao_ponto(
+                caminho,
+                competencia_esperada=competencia_esperada,
+                nomes_esperados=[nome] if nome else None,
+            ))
         except Exception as exc:
             resultados.append({"status": "Reprovado", "sucesso": False, "colaboradores": [], "erro": str(exc), "arquivo": caminho})
 
@@ -2653,6 +4041,7 @@ def processar_cartao_ponto_multiplos(caminhos_arquivos, competencia_esperada=Non
         base["paginas"] = sorted(set((base.get("paginas") or []) + (c.get("paginas") or [])))
         base["qtd_horarios"] = int(base.get("qtd_horarios") or 0) + int(c.get("qtd_horarios") or 0)
         base["marcacoes_encontradas"] = bool(base["qtd_horarios"] >= 8 or base.get("marcacoes_encontradas") or c.get("marcacoes_encontradas"))
+        _mesclar_evidencia_marcacoes(base, c)
         if (not base.get("assinatura")) and c.get("assinatura"):
             base["assinatura"] = True
             base["assinatura_tipo"] = c.get("assinatura_tipo")
@@ -2663,11 +4052,75 @@ def processar_cartao_ponto_multiplos(caminhos_arquivos, competencia_esperada=Non
             base["competencia"] = c.get("competencia")
 
     consolidados = list(by_nome.values())
+    for item in consolidados:
+        item["marcacoes"] = bool(item.get("marcacoes_encontradas") or item.get("marcacoes"))
+        if item.get("marcacoes_leitura_revisar"):
+            item["marcacoes_status"] = "REVISAR"
+    regras = validar_cartao_ponto(consolidados)
+    assinatura_resumo = montar_resumo_assinaturas(consolidados)
+    qualidades_arquivos = [r.get("qualidade_documento") for r in resultados if r.get("qualidade_documento")]
+    erros_qualidade = []
+    avisos_qualidade = []
+    for r in resultados:
+        for erro in r.get("erros", []) or []:
+            if "nome informado" in str(erro).lower() or "confirmar o nome manuscrito" in str(erro).lower():
+                if erro not in erros_nome_associacao:
+                    erros_nome_associacao.append(erro)
+            if "qualidade" in str(erro).lower() or "parcialmente" in str(erro).lower():
+                if erro not in erros_qualidade:
+                    erros_qualidade.append(erro)
+        for aviso in r.get("avisos_globais", []) or []:
+            if "qualidade" in str(aviso).lower() or "parcialmente" in str(aviso).lower():
+                if aviso not in avisos_qualidade:
+                    avisos_qualidade.append(aviso)
+    erros_finais = list(erros_associacao)
+    erros_regras = list(regras.get("erros", []) or [])
+    if erros_nome_associacao:
+        erros_regras = [
+            erro for erro in erros_regras
+            if "nenhum colaborador encontrado" not in str(erro).lower()
+        ]
+    for erro in erros_nome_associacao:
+        if erro not in erros_finais:
+            erros_finais.append(erro)
+    if not erros_associacao:
+        for erro in erros_regras:
+            if erro not in erros_finais:
+                erros_finais.append(erro)
+    for erro in erros_qualidade:
+        if erro not in erros_finais:
+            erros_finais.append(erro)
+    avisos_finais = list(avisos_associacao)
+    for aviso in erros_nome_associacao:
+        if aviso not in avisos_finais:
+            avisos_finais.append(aviso)
+    for aviso in regras.get("avisos", []) or []:
+        if aviso not in avisos_finais:
+            avisos_finais.append(aviso)
+    for aviso in avisos_qualidade:
+        if aviso not in avisos_finais:
+            avisos_finais.append(aviso)
+    status_final = "Reprovado" if (erros_associacao or erros_nome_associacao or erros_qualidade) else (regras.get("status") or ("Reprovado" if not consolidados else "Parcial"))
+    if erros_associacao:
+        mensagem_final = f"{len(erros_associacao)} associação(ões) inválida(s). Verifique o nome e o PDF de cada colaborador."
+    elif erros_nome_associacao:
+        mensagem_final = erros_nome_associacao[0]
+    elif erros_qualidade:
+        mensagem_final = erros_qualidade[0]
+    elif avisos_qualidade:
+        mensagem_final = avisos_qualidade[0]
+    else:
+        mensagem_final = f"{len(consolidados)} colaborador(es) consolidados em {len(caminhos_arquivos or [])} PDF(s)."
     return {
-        "status": "Aprovado" if consolidados and all(c.get("assinatura") for c in consolidados if c.get("nome") != "Colaborador sem nome") else "Parcial",
+        "status": status_final,
         "sucesso": True,
-        "mensagem": f"{len(consolidados)} colaborador(es) consolidados em {len(caminhos_arquivos or [])} PDF(s).",
+        "mensagem": mensagem_final,
         "colaboradores": consolidados,
+        "assinaturas": assinatura_resumo,
+        "erros": erros_finais,
+        "avisos": avisos_finais,
+        "avisos_globais": avisos_finais,
+        "qualidade_documentos": qualidades_arquivos,
         "resultados_arquivos": resultados,
     }
 

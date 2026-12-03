@@ -81,6 +81,17 @@ Validacao:
 - Um dia com pelo menos duas batidas validas pode ser OK.
 - Um dia com uma ou nenhuma batida deve ser Revisar ou Incompleto.
 - Se houver varias pessoas no arquivo, retorne todas em colaboradores.
+- O nome do empregador e o CNPJ no cartao sao informacoes opcionais. Nunca
+  reprove a identificacao do colaborador somente porque o campo empregador
+  esta vazio; use o contexto enviado pelo portal quando houver CNPJ ou empresa
+  de referencia.
+- Ausencia de marcacoes em varios dias nao prova erro de leitura nem fraude.
+  O colaborador pode ter faltado ou ter trabalhado somente em parte do mes.
+  Diferencie "SEM_MARCACAO" (celula vazia) de "ILEGIVEL" (existe escrita,
+  mas nao foi possivel ler) e nao reprove automaticamente por falta de dias.
+- Quando houver poucas marcacoes, informe os dias encontrados e mantenha o
+  documento como Processado ou Revisar conforme os demais campos; nunca use
+  "falta generalizada" como motivo automatico de reprovacao.
 """
 
 

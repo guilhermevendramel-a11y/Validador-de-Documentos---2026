@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from validators.fgts.rules import validar_fgts
-from validators.fgts.secoes import validar_secoes
+from validators.fgts.secoes import detectar_secoes, validar_secoes
 from validators.fgts.validator import FGTSValidator
 
 
@@ -22,7 +22,54 @@ class TestFGTSSimulado(unittest.TestCase):
         self.assertTrue(secoes["Relação de Categorias"])
         self.assertTrue(secoes["Relação de Estabelecimentos"])
         self.assertTrue(secoes["Relação de Tipos de Valor"])
-        self.assertTrue(secoes["Relação de Tomadores"])
+        self.assertTrue(secoes["Relação de Tomadores de Serviço"])
+
+    def test_detectar_secoes_mapeia_paginas_sem_confundir_cabecalhos(self):
+        paginas = [
+            {"pagina": 1, "texto": "Relação de Trabalhadores\nEstabelecimento: 1"},
+            {"pagina": 2, "texto": "Relação de Categorias\nEstabelecimento: 1\nEstabelecimento: 2"},
+            {"pagina": 3, "texto": "Total FGTS\nDescrição das categorias"},
+            {"pagina": 4, "texto": "Relação de Tipos de Valor\nEstabelecimento: 1\nEstabelecimento: 2"},
+            {"pagina": 5, "texto": "Relação de Tomadores de Serviço\nTomador: 90.000.00000/00"},
+        ]
+
+        secoes = detectar_secoes("", paginas=paginas)
+
+        self.assertEqual(secoes["Relação de Trabalhadores"]["paginas"], [1])
+        self.assertEqual(secoes["Relação de Categorias"]["paginas"], [2, 3])
+        self.assertEqual(secoes["Relação de Estabelecimentos"]["paginas"], [])
+        self.assertEqual(secoes["Relação de Tipos de Valor"]["paginas"], [4])
+        self.assertEqual(secoes["Relação de Tomadores de Serviço"]["paginas"], [5])
+
+    def test_detectar_secoes_considera_continuacao_de_categorias(self):
+        paginas = [
+            {"pagina": 1, "texto": "Relação de Categorias\nCategoria Qtd. Trabalhadores"},
+            {"pagina": 2, "texto": "Total FGTS\nDescrição das categorias:\n101 - Empregado"},
+        ]
+
+        secoes = detectar_secoes("", paginas=paginas)
+
+        self.assertEqual(secoes["Relação de Categorias"]["paginas"], [1, 2])
+
+    def test_detectar_secoes_exige_titulo_proprio_para_estabelecimentos(self):
+        paginas = [
+            {
+                "pagina": 1,
+                "texto": (
+                    "Relação de Categorias\n"
+                    "Estabelecimento: 78.023.116/0001-33\n"
+                    "Total do Estabelecimento"
+                ),
+            },
+            {
+                "pagina": 2,
+                "texto": "Relação de Estabelecimentos\nCNPJ\nRazão Social",
+            },
+        ]
+
+        secoes = detectar_secoes("", paginas=paginas)
+
+        self.assertEqual(secoes["Relação de Estabelecimentos"]["paginas"], [2])
 
     def test_validar_fgts_trata_tomadores_como_excecao(self):
         relatorio = {
@@ -59,7 +106,7 @@ class TestFGTSSimulado(unittest.TestCase):
             "Relação de Categorias": True,
             "Relação de Estabelecimentos": True,
             "Relação de Tipos de Valor": True,
-            "Relação de Tomadores": False,
+            "Relação de Tomadores de Serviço": False,
         },
     )
     @patch(

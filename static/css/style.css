@@ -148,6 +148,11 @@ input[type="text"] {
 /* Helpers para Cores de Status dentro da Tabela */
 .text-sucesso { color: #2e7d32; font-weight: bold; }
 .text-alerta { color: #c62828; font-weight: bold; }
+.inss-total-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.inss-total-card { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; display: grid; gap: 3px; padding: 10px 12px; }
+.inss-total-card span, .inss-total-card small { color: #6b7280; font-size: 11px; }
+.inss-total-card strong { color: #1f2937; font-size: 16px; }
+.card small { color: #6b7280; display: block; font-size: 11px; margin: -4px 0 8px; }
 
 /* Classe para o texto de processamento */
 .loading {
@@ -216,4 +221,8 @@ input[type="text"] {
     40% { color: #666; text-shadow: .25em 0 0 rgba(0,0,0,0), .5em 0 0 rgba(0,0,0,0); }
     60% { text-shadow: .25em 0 0 #666, .5em 0 0 rgba(0,0,0,0); }
     80%, 100% { text-shadow: .25em 0 0 #666, .5em 0 0 #666; }
+}
+
+@media (max-width: 760px) {
+    .inss-total-grid { grid-template-columns: 1fr; }
 }

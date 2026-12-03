@@ -33,9 +33,9 @@ def extrair_competencia_do_texto(texto):
     return datas_isoladas[0] if datas_isoladas else None
 
 
-def extrair_texto_inss(pdf_path):
+def extrair_texto_inss(pdf_path, retornar_documento=False):
     resultado = extrair_documento_inteligente(pdf_path, tipo_documento="inss", usar_ocr=True)
     texto = resultado.get("texto", "")
     comp = extrair_competencia_do_texto(texto)
     print(f"[INSS] metodo={resultado.get('metodo')} qualidade={resultado.get('qualidade')} competencia={comp}")
-    return texto
+    return resultado if retornar_documento else texto

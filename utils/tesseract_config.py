@@ -23,8 +23,6 @@ if os.name == "nt":  # Windows (apenas debug local)
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
         os.path.join(local_appdata, "Programs", "Tesseract-OCR", "tesseract.exe") if local_appdata else None,
-        r"C:\Users\Notebook\AppData\Local\Programs\Tesseract-OCR\tesseract.exe",
-        r"C:\Users\notebook\AppData\Local\Programs\Tesseract-OCR\tesseract.exe",
     ])
 
     if tesseract_cmd:

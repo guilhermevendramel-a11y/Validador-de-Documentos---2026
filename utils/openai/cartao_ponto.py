@@ -68,6 +68,19 @@ def _post_openai_response(content, model=None, temperature=0):
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key:
         return None, "openai_sem_api_key"
+    endpoint = os.getenv("OPENAI_API_URL", "https://api.openai.com/v1/responses").strip()
+    try:
+        timeout = max(5, int(os.getenv("OPENAI_TIMEOUT_SECONDS", "30")))
+    except (TypeError, ValueError):
+        timeout = 30
+    proxy = os.getenv("OPENAI_PROXY", "").strip()
+    # O ambiente local pode conter HTTP_PROXY/ALL_PROXY apontando para um
+    # agente inexistente (por exemplo, 127.0.0.1:9). Para a OpenAI, use
+    # conexão direta por padrão; somente use proxy quando OPENAI_PROXY for
+    # explicitamente configurado.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    ) if proxy else urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # Cartao ponto visual: usar apenas modelos com suporte robusto a input_image.
     modelos = [
         model or os.getenv("OPENAI_MODEL_CARTAO_PONTO", "gpt-4.1-mini-2025-04-14"),
@@ -83,7 +96,7 @@ def _post_openai_response(content, model=None, temperature=0):
             "input": [{"role": "user", "content": content}],
         }
         req = urllib.request.Request(
-            "https://api.openai.com/v1/responses",
+            endpoint,
             data=json.dumps(body).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -92,7 +105,7 @@ def _post_openai_response(content, model=None, temperature=0):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw), None
         except urllib.error.HTTPError as exc:
@@ -101,6 +114,13 @@ def _post_openai_response(content, model=None, temperature=0):
             except Exception:
                 ultimo_erro = str(exc)
             continue
+        except urllib.error.URLError as exc:
+            # Falha de rede não depende do modelo. Repetir a mesma chamada
+            # quatro vezes apenas aumenta o tempo da validação.
+            motivo = getattr(exc, "reason", None) or str(exc)
+            return None, f"erro_openai_conexao:{motivo}"
+        except TimeoutError:
+            return None, "erro_openai_timeout"
         except Exception as exc:
             ultimo_erro = str(exc)
             continue
@@ -188,6 +208,12 @@ Regras obrigatórias para nome:
 - não pode conter termos de empresa/cabeçalho/rodapé;
 - se houver dúvida, ruído ou baixa legibilidade, retorne nome vazio e nome_encontrado=false;
 - confianca deve ser baixa (<0.78) quando o nome estiver duvidoso.
+- O empregador e o CNPJ do formulario são opcionais para identificar o
+  colaborador. Não reprovar somente porque esses campos estão vazios.
+- Dias sem marcação podem ser faltas ou período parcial de trabalho. Não
+  tratar ausência generalizada de horários como falha de OCR ou reprovação
+  automática; informe os dias vazios e use revisão apenas quando houver
+  escrita ilegível.
 Competência esperada: {competencia_esperada or "não informada"}.
 """)
     else:

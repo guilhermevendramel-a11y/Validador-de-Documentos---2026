@@ -8,13 +8,15 @@
         </div>
 
         <div style="margin-bottom: 12px;">
-            <label>1. Guia + Comprovante de Pagamento (PDF):</label>
-            <input type="file" name="guia_inss" required>
+            <label>1. Guias + comprovantes de pagamento (PDF):</label>
+            <input type="file" name="guia_inss" accept=".pdf" multiple required>
+            <small>Envie um PDF único ou vários PDFs. As guias serão somadas sem duplicar páginas.</small>
         </div>
 
         <div style="margin-bottom: 12px;">
-            <label>2. Relatórios da DCTFWeb (PDF):</label>
-            <input type="file" name="dctfweb" required>
+            <label>2. Recibo e relatórios da DCTFWeb (PDF):</label>
+            <input type="file" name="dctfweb" accept=".pdf" multiple required>
+            <small>O total do Recibo de Entrega será usado como referência.</small>
         </div>
 
         <button class="btn" type="submit" style="width: 100%;">
@@ -85,7 +87,25 @@
 
                     <strong>Competência:</strong> ${data.competencia || "—"}<br>
 
-                    <strong>Valor INSS:</strong> ${valorFormatado}
+                    <strong>Total consolidado:</strong> ${valorFormatado}
+                </div>
+
+                <div class="inss-total-grid">
+                    <div class="inss-total-card">
+                        <span>Total das guias</span>
+                        <strong>R$ ${Number(data.consolidacao?.total_guias ?? data.valor_guia ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+                        <small>${data.consolidacao?.qtd_guias || 0} guia(s)</small>
+                    </div>
+                    <div class="inss-total-card">
+                        <span>Total dos comprovantes</span>
+                        <strong>R$ ${Number(data.consolidacao?.total_comprovantes ?? data.valor_comprovante ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+                        <small>${data.consolidacao?.qtd_comprovantes || 0} comprovante(s)</small>
+                    </div>
+                    <div class="inss-total-card">
+                        <span>Total do recibo DCTFWeb</span>
+                        <strong>R$ ${Number(data.consolidacao?.total_recibo_dctf ?? data.valor_dctf ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+                        <small>Diferença: R$ ${Number(data.consolidacao?.diferenca_guias_recibo ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</small>
+                    </div>
                 </div>
 
                 <table class="tabela-resultado">
@@ -116,8 +136,16 @@
                     status: data.competencia_dctf_ok
                 },
                 {
-                    label: "Estrutura DCTF",
-                    status: data.estrutura_dctf_ok
+                    label: "Recibo de Entrega DCTFWeb",
+                    status: data.recibo_dctf_ok
+                },
+                {
+                    label: "Declaração Completa DCTFWeb",
+                    status: data.declaracao_completa_ok
+                },
+                {
+                    label: "Relatório de Débitos DCTFWeb",
+                    status: data.relatorio_debitos_ok
                 },
                 {
                     label: "Relatório de Créditos DCTFWeb",

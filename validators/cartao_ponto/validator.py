@@ -119,7 +119,11 @@ class CartaoPontoValidator:
             dias = col.get("dias_trabalhados", 0)
             horas = col.get("horas_total", 0)
 
-            marcacoes_ok = dias >= 5
+            # Cinco dias não é um mínimo universal: o colaborador pode ter
+            # trabalhado apenas parte da competência. A regra de negócio deve
+            # distinguir ausência real de falha de leitura, sem reprovar por
+            # quantidade mínima arbitrária.
+            marcacoes_ok = dias > 0
 
             # 🔥 agora assinatura funciona
             assinatura_ok = False

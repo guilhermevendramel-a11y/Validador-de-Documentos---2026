@@ -2,8 +2,9 @@ import re
 
 from validators.fgts.guia.parser import extrair_resumo_guia_comprovante
 from validators.fgts.relatorio.parser import extrair_colaboradores_fgts_digital, extrair_resumo_fgts_digital
-from validators.fgts.secoes import validar_secoes
+from validators.fgts.secoes import detectar_secoes, validar_secoes
 from utils.gemini.fgts import extrair_fgts
+from utils.ocr import extrair_documento_inteligente
 from utils.ocr.ocr_fgts import extrair_texto_fgts
 
 
@@ -46,8 +47,12 @@ class FGTSValidator:
         print("[FGTS] Lendo GUIA...")
         texto_guia = extrair_texto_fgts(guia_pdf)
 
-        print("[FGTS] Lendo RELATORIO...")
-        texto_rel = extrair_texto_fgts(relatorio_pdf)
+        print("[FGTS] Lendo FGTS DIGITAL...")
+        ocr_relatorio = extrair_documento_inteligente(relatorio_pdf, tipo_documento="fgts", usar_ocr=True)
+        texto_rel = ocr_relatorio.get("texto", "")
+        if not texto_rel:
+            # Mantém compatibilidade com integrações que substituem o leitor legado.
+            texto_rel = extrair_texto_fgts(relatorio_pdf)
 
         print("[FGTS] Extraindo resumo do FGTS Digital...")
         dados_rel = extrair_resumo_fgts_digital(texto_rel)
@@ -121,13 +126,17 @@ class FGTSValidator:
         if valor_guia and valor_comprovante and not guia_comprovante_ok:
             erros.append("Valor da guia divergente do comprovante")
 
-        documentos_status = validar_secoes(texto_rel)
+        documentos_detalhes = detectar_secoes(texto_rel, paginas=ocr_relatorio.get("paginas"))
+        documentos_status = validar_secoes(texto_rel, paginas=ocr_relatorio.get("paginas"))
+        for nome, encontrado in documentos_status.items():
+            if nome in documentos_detalhes and encontrado:
+                documentos_detalhes[nome]["encontrado"] = True
         documentos_pendentes = [
             nome for nome, ok in documentos_status.items()
             if not ok
         ]
         for documento in documentos_pendentes:
-            if documento == "Relação de Tomadores":
+            if documento == "Relação de Tomadores de Serviço":
                 avisos.append("Relação de Tomadores de Serviço não identificada; validação considerada até a Relação de Tipos de Valor")
                 continue
             erros.append(f"Documento pendente: {documento}")
@@ -173,6 +182,12 @@ class FGTSValidator:
             "valor_ok": valor_ok,
             "guia_comprovante_ok": guia_comprovante_ok,
             "documentos": documentos_status,
+            "documentos_detalhes": documentos_detalhes,
+            "documento_origem": {
+                "metodo": ocr_relatorio.get("metodo"),
+                "qualidade": ocr_relatorio.get("qualidade"),
+                "paginas": len(ocr_relatorio.get("paginas") or []),
+            },
             "trabalhadores": trabalhadores_exibicao,
             "colaboradores": trabalhadores_exibicao,
             "linhas": linhas,

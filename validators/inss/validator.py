@@ -2,7 +2,7 @@ import re
 import utils.tesseract_config
 from rapidfuzz import fuzz
 
-from validators.inss.guia_comprovante import validar_guia_comprovante
+from validators.inss.guia_comprovante import validar_guia_comprovante, validar_guias_comprovantes
 from validators.inss.dctfweb import validar_dctfweb
 from utils.ocr.ocr_inss import extrair_texto_inss
 
@@ -124,6 +124,12 @@ def comparar_empresa(e1, e2):
     return score >= 70
 
 
+def formatar_valor(valor):
+    if valor is None:
+        return "não identificado"
+    return f"R$ {float(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
 # ============================================================
 # VALIDATOR
 # ============================================================
@@ -135,13 +141,49 @@ class INSSValidator:
         print("\n================= INSS VALIDATOR =================")
 
         # OCR
-        texto_guia = extrair_texto_inss(guia_comprovante_pdf) or ""
-        texto_dctf = extrair_texto_inss(dctfweb_pdf) or ""
+        leitura_guia = extrair_texto_inss(guia_comprovante_pdf, retornar_documento=True)
+        leitura_dctf = extrair_texto_inss(dctfweb_pdf, retornar_documento=True)
 
-        # Extração
-        guia_parser = validar_guia_comprovante(texto_guia, competencia_esperada)
-        guia = {**guia_parser, **dados_ia} if isinstance(dados_ia, dict) else guia_parser
-        dctf = validar_dctfweb(texto_dctf, competencia_esperada) or {}
+        # Mantém compatibilidade com integrações que substituem o OCR por
+        # uma string, mas aproveita o detalhamento por página quando o OCR
+        # nativo devolve o documento completo.
+        if isinstance(leitura_guia, dict):
+            texto_guia = leitura_guia.get("texto", "") or ""
+        else:
+            texto_guia = leitura_guia or ""
+
+        if isinstance(leitura_dctf, dict):
+            texto_dctf = leitura_dctf.get("texto", "") or ""
+            paginas_dctf = leitura_dctf.get("paginas") or None
+        else:
+            texto_dctf = leitura_dctf or ""
+            paginas_dctf = None
+
+        # Extração. Quando o PDF tem várias páginas, consolida somente as
+        # páginas principais das guias e vincula os comprovantes por número.
+        if isinstance(leitura_guia, dict) and leitura_guia.get("paginas"):
+            guia_parser = validar_guias_comprovantes(leitura_guia["paginas"], competencia_esperada)
+        else:
+            guia_parser = validar_guia_comprovante(texto_guia, competencia_esperada)
+
+        if isinstance(dados_ia, dict):
+            # A IA pode complementar campos ausentes, mas nunca deve
+            # substituir o total consolidado calculado página a página.
+            guia = {
+                **guia_parser,
+                **{
+                    chave: valor
+                    for chave, valor in dados_ia.items()
+                    if chave not in guia_parser or guia_parser.get(chave) is None
+                },
+            }
+        else:
+            guia = guia_parser
+        dctf = validar_dctfweb(
+            texto_dctf,
+            competencia_esperada,
+            paginas=paginas_dctf,
+        ) or {}
 
         # -------------------------
         # NORMALIZAÇÃO
@@ -180,16 +222,28 @@ class INSSValidator:
             abs(valor_guia - valor_dctf) <= 0.02
         )
 
+        consolidacao = guia.get("consolidacao") or {}
+        tem_consolidacao = bool(consolidacao.get("qtd_guias"))
+
         comprovante_ok = (
             valor_guia is not None and
             valor_comprovante is not None and
-            abs(valor_guia - valor_comprovante) <= 0.02
+            abs(valor_guia - valor_comprovante) <= 0.02 and
+            (
+                not tem_consolidacao
+                or (
+                    not consolidacao.get("guias_sem_comprovante")
+                    and not consolidacao.get("comprovantes_sem_guia")
+                )
+            )
         )
 
         competencia_guia_ok = competencia_guia == competencia_esperada_norm
         competencia_dctf_ok = competencia_dctf == competencia_esperada_norm
 
-        pagamento_ok = guia.get("pagamento_identificado") or valor_comprovante is not None
+        pagamento_ok = guia.get("pagamento_identificado") or (
+            valor_comprovante is not None and not tem_consolidacao
+        )
 
         declaracao_completa_ok = bool(dctf.get("declaracao_completa") or dctf.get("declaracao"))
         relatorio_debitos_ok = bool(dctf.get("relatorio_debitos") or dctf.get("resumo_debitos"))
@@ -208,10 +262,20 @@ class INSSValidator:
         avisos = []
 
         if not confronto_ok:
-            erros.append(f"Valor guia ({valor_guia}) != DCTF ({valor_dctf})")
+            erros.append(
+                f"Total das guias ({formatar_valor(valor_guia)}) "
+                f"!= total do recibo DCTFWeb ({formatar_valor(valor_dctf)})"
+            )
 
         if not comprovante_ok:
-            erros.append(f"Valor guia ({valor_guia}) != comprovante ({valor_comprovante})")
+            erros.append(
+                f"Total dos comprovantes ({formatar_valor(valor_comprovante)}) "
+                f"!= total das guias ({formatar_valor(valor_guia)})"
+            )
+            for pendencia in consolidacao.get("guias_sem_comprovante") or []:
+                erros.append(f"Guia sem comprovante vinculado: {pendencia}")
+            for pendencia in consolidacao.get("comprovantes_sem_guia") or []:
+                erros.append(f"Comprovante sem guia vinculada: {pendencia}")
 
         if not empresa_ok:
             erros.append("Empresa divergente entre Guia e DCTFWeb")
@@ -235,8 +299,8 @@ class INSSValidator:
             avisos.append("Pagamento não identificado")
 
         validacoes = [
-            {"item": "Valor Guia vs DCTF", "ok": confronto_ok},
-            {"item": "Valor Guia vs Comprovante", "ok": comprovante_ok},
+            {"item": "Total das Guias vs Recibo DCTFWeb", "ok": confronto_ok},
+            {"item": "Total dos Comprovantes vs Total das Guias", "ok": comprovante_ok},
             {"item": "Empresa", "ok": empresa_ok},
             {"item": "Competência Guia", "ok": competencia_guia_ok},
             {"item": "Competência DCTF", "ok": competencia_dctf_ok},
@@ -257,9 +321,35 @@ class INSSValidator:
         else:
             status = "Aprovado"
 
+        consolidacao_resultado = dict(consolidacao)
+        consolidacao_resultado.update(
+            {
+                "total_recibo_dctf": valor_dctf,
+                "diferenca_guias_recibo": round(valor_guia - valor_dctf, 2)
+                if valor_guia is not None and valor_dctf is not None
+                else None,
+                "diferenca_comprovantes_guias": round(valor_comprovante - valor_guia, 2)
+                if valor_comprovante is not None and valor_guia is not None
+                else None,
+                "bate_com_recibo": confronto_ok,
+                "bate_com_guias": comprovante_ok,
+            }
+        )
+
+        if consolidacao_resultado:
+            if confronto_ok and comprovante_ok:
+                mensagem = (
+                    f"{consolidacao_resultado.get('qtd_guias', 1)} guia(s) consolidadas: "
+                    "totais conferem com o recibo DCTFWeb e os comprovantes."
+                )
+            else:
+                mensagem = "Validação com divergência nos totais consolidados"
+        else:
+            mensagem = "Validação concluída" if not erros else "Validação com inconsistências"
+
         return {
             "status": status,
-            "mensagem": "Validação concluída" if not erros else "Validação com inconsistências",
+            "mensagem": mensagem,
 
             "empresa": empresa_guia,
             "empresa_guia": empresa_guia,
@@ -287,5 +377,14 @@ class INSSValidator:
             "relatorio_debitos_ok": relatorio_debitos_ok,
             "relatorio_creditos_ok": relatorio_creditos_ok,
             "recibo_dctf_ok": recibo_dctf_ok,
-            "validacoes": validacoes
+            "consolidacao": consolidacao_resultado,
+            "guias": guia.get("guias", []),
+            "validacoes": validacoes,
+            "secoes_dctfweb": dctf.get("secoes", {}),
+            "paginas_dctfweb": dctf.get("paginas_secoes", {}),
+            "documento_dctfweb": {
+                "metodo": leitura_dctf.get("metodo") if isinstance(leitura_dctf, dict) else None,
+                "qualidade": leitura_dctf.get("qualidade") if isinstance(leitura_dctf, dict) else None,
+                "paginas": len(paginas_dctf or []),
+            },
         }

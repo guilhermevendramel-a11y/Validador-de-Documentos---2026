@@ -76,6 +76,7 @@ def extrair_resumo_fgts_digital(texto):
     valor = _extrair_valor_por_rotulo(
         texto,
         [
+            "TOTAL FGTS",
             "TOTAL DA GUIA",
             "VALOR A RECOLHER",
             "VALOR A PAGAR",
@@ -191,7 +192,7 @@ def extrair_dados_relatorio(texto, tomador_alvo=None):
     tags_obrigatorias = {
         "Relação de Categorias": "RELAÇÃO DE CATEGORIAS",
         "Relação de Tipos de Valor": "RELAÇÃO DE TIPOS DE VALOR",
-        "Relação de Tomadores": "RELAÇÃO DE TOMADORES",
+        "Relação de Tomadores de Serviço": "RELAÇÃO DE TOMADORES",
         "Relação de Estabelecimentos": "RELAÇÃO DE ESTABELECIMENTOS",
         "Relação de Trabalhadores": "RELAÇÃO DE TRABALHADORES"
     }

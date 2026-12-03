@@ -1,6 +1,8 @@
 import re
 import unicodedata
 
+from validators.inss.secoes import detectar_secoes_dctfweb
+
 
 def normalizar_valor(valor):
     if not valor:
@@ -20,7 +22,10 @@ def _sem_acento(texto):
 
 def _normalizar_texto(texto):
     linhas_norm = []
+    texto = str(texto or "").replace("�", "")
     for linha in _sem_acento(texto).upper().splitlines():
+        # Confusão comum do OCR: a letra O no lugar do zero em MM/AAAA.
+        linha = re.sub(r"\bO(?=[1-9]/(?:19|20)\d{2}\b)", "0", linha)
         linha = re.sub(r"[^A-Z0-9/,\.\-\s]+", " ", linha)
         linha = re.sub(r"\s+", " ", linha).strip()
         if linha:
@@ -102,6 +107,21 @@ def _extrair_valor_dctf(texto):
                 if valor is not None:
                     return valor
 
+    # O Recibo de Entrega traz o total consolidado em uma linha própria.
+    # Esse total deve vencer os "Saldo a Pagar" individuais dos relatórios
+    # detalhados que aparecem nas páginas seguintes.
+    for idx, linha in enumerate(linhas):
+        if not re.fullmatch(r"TOTAL(?:\s+R\$?)?", linha.upper().strip()):
+            continue
+        for trecho in (
+            linha,
+            " ".join(linhas[idx : idx + 2]),
+            " ".join(linhas[idx : idx + 3]),
+        ):
+            valor = _melhor_valor_linha(trecho)
+            if valor is not None:
+                return valor
+
     for idx, linha in enumerate(linhas):
         linha_u = linha.upper()
         if "SALDO A PAGAR" not in linha_u:
@@ -121,41 +141,56 @@ def _extrair_valor_dctf(texto):
     return None
 
 
-def validar_dctfweb(texto: str, competencia_esperada: str):
+def _normalizar_competencia_esperada(competencia):
+    match = re.search(r"\b(0[1-9]|1[0-2])/((?:19|20)\d{2})\b", str(competencia or ""))
+    return match.group(0) if match else None
+
+
+def _extrair_competencia(texto_norm, competencia_esperada):
+    esperada = _normalizar_competencia_esperada(competencia_esperada)
+    encontradas = re.findall(r"\b(0[1-9]|1[0-2])/((?:19|20)\d{2})\b", texto_norm)
+    datas = [f"{mes}/{ano}" for mes, ano in encontradas]
+
+    # Em documentos escaneados, a primeira ocorrência pode sair com o ano
+    # errado. Se a competência esperada aparece em outra seção, ela é a
+    # evidência mais confiável para este confronto.
+    if esperada and esperada in datas:
+        return esperada
+
+    contexto = re.search(
+        r"PERIODO\s+DE\s+APURACAO[^0-9]{0,20}((?:0[1-9]|1[0-2])/(?:19|20)\d{2})",
+        texto_norm,
+    )
+    if contexto:
+        return contexto.group(1)
+
+    if not datas:
+        return None
+
+    contagem = {data: datas.count(data) for data in set(datas)}
+    return max(contagem, key=contagem.get)
+
+
+def validar_dctfweb(texto: str, competencia_esperada: str, paginas=None):
     texto_norm = _normalizar_texto(texto)
 
     empresa_nome = _extrair_empresa_nome(texto)
     cnpj = extrair_cnpj(texto)
     empresa = empresa_nome
 
-    competencia = None
-    m = re.search(r"PERIODO\s+DE\s+APURACAO\s*(\d{2}/\d{4})", texto_norm)
-    if m:
-        competencia = m.group(1)
-    if not competencia:
-        m = re.search(r"\b\d{2}/\d{4}\b", texto_norm)
-        if m:
-            competencia = m.group()
+    competencia = _extrair_competencia(texto_norm, competencia_esperada)
 
     valor_float = _extrair_valor_dctf(texto)
     valor = None
     if valor_float is not None:
         valor = f"{valor_float:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
+    detalhes_secoes = detectar_secoes_dctfweb(texto, paginas=paginas)
     secoes = {
-        "recibo_entrega": bool(re.search(r"RECIBO\s+DE\s+ENTREGA", texto_norm)),
-        "relatorio_debitos": bool(
-            re.search(r"RELATORIO\s+(?:RESUMO\s+)?DE\s+DEBITOS|RESUMO\s+DE\s+DEBITOS|DEBITOS\s+APURADOS", texto_norm)
-        ),
-        "relatorio_creditos": bool(
-            re.search(r"RELATORIO\s+(?:RESUMO\s+DE\s+)?CREDITOS|RESUMO\s+DE\s+CREDITOS|CREDITOS\s+VINCULAVEIS", texto_norm)
-        ),
-        "declaracao_completa": bool(
-            re.search(
-                r"DECLARACAO\s+COMPLETA|DCTFWEB",
-                texto_norm,
-            )
-        ),
+        "recibo_entrega": detalhes_secoes["Recibo de Entrega"]["encontrado"],
+        "relatorio_debitos": detalhes_secoes["Relatório de Débitos"]["encontrado"],
+        "relatorio_creditos": detalhes_secoes["Relatório de Créditos"]["encontrado"],
+        "declaracao_completa": detalhes_secoes["Declaração Completa"]["encontrado"],
     }
 
     recibo_zerado = valor_float == 0 if valor_float is not None else False
@@ -183,4 +218,10 @@ def validar_dctfweb(texto: str, competencia_esperada: str):
         "recibo_zerado": recibo_zerado,
         "debitos_identificados": debitos_identificados,
         "situacao_concluida": situacao_concluida,
+        "secoes": detalhes_secoes,
+        "paginas_secoes": {
+            nome: item["paginas"]
+            for nome, item in detalhes_secoes.items()
+            if item["encontrado"]
+        },
     }

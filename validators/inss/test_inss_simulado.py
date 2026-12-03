@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import patch
 
 from validators.inss.dctfweb import validar_dctfweb
+from validators.inss.guia_comprovante import validar_guias_comprovantes
+from validators.inss.secoes import detectar_secoes_dctfweb
 from validators.inss.validator import INSSValidator
 
 
@@ -32,6 +34,98 @@ class TestINSSSimulado(unittest.TestCase):
 
         self.assertEqual(dados["valor"], "56.554,26")
         self.assertEqual(dados["valor_float"], 56554.26)
+
+    def test_detectar_secoes_dctfweb_mapeia_paginas_e_tolera_ocr_de_acentos(self):
+        paginas = [
+            {"pagina": 1, "texto": "RECIBO DE ENTREGA DA DCTFWEB"},
+            {"pagina": 2, "texto": "RELAT�RIO DA DECLARA��O COMPLETA\nDADOS INICIAIS"},
+            {"pagina": 3, "texto": "RELAT�RIO DE D�BITOS\nD�BITO APURADO"},
+        ]
+
+        secoes = detectar_secoes_dctfweb("", paginas=paginas)
+
+        self.assertEqual(secoes["Recibo de Entrega"]["paginas"], [1])
+        self.assertEqual(secoes["Declaração Completa"]["paginas"], [2])
+        self.assertEqual(secoes["Relatório de Débitos"]["paginas"], [3])
+        self.assertFalse(secoes["Relatório de Créditos"]["encontrado"])
+
+    def test_validar_dctfweb_considera_creditos_opcionais(self):
+        texto = """
+        RECIBO DE ENTREGA DA DCTFWEB
+        RELATORIO DA DECLARACAO COMPLETA - DCTFWEB
+        RELATORIO DE DEBITOS
+        PERIODO DE APURACAO 04/2026
+        TOTAL R$ 100,00
+        """
+
+        dados = validar_dctfweb(texto, "04/2026")
+
+        self.assertTrue(dados["recibo_entrega"])
+        self.assertTrue(dados["declaracao_completa"])
+        self.assertTrue(dados["relatorio_debitos"])
+        self.assertFalse(dados["relatorio_creditos"])
+        self.assertEqual(dados["paginas_secoes"]["Relatório de Débitos"], [1])
+
+    def test_consolida_varias_guias_e_comprovantes_sem_somar_paginas_de_continuacao(self):
+        paginas = [
+            {
+                "pagina": 1,
+                "texto": """
+                Documento de Arrecadacao de Receitas Federais
+                CNPJ 78.023.116/0001-33
+                MSE ENGENHARIA LTDA
+                Numero do Documento 07.16.26258.5823782-7
+                PA:08/2026
+                Valor Total do Documento
+                26.135,79
+                """,
+            },
+            {
+                "pagina": 2,
+                "texto": """
+                Documento de Arrecadacao de Receitas Federais
+                Totais 26.135,79
+                """,
+            },
+            {
+                "pagina": 3,
+                "texto": """
+                Comprovante de pagamento - DARF
+                Numero do documento: 07.16.26258.5823782-7
+                valor total: R$ 26.135,79
+                data do pagamento: 18/09/2026
+                """,
+            },
+            {
+                "pagina": 4,
+                "texto": """
+                Documento de Arrecadacao de Receitas Federais
+                CNPJ 78.023.116/0001-33
+                MSE ENGENHARIA LTDA
+                Numero do Documento 07.16.26258.5820607-7
+                PA:08/2026
+                Valor Total do Documento
+                335.283,43
+                """,
+            },
+            {
+                "pagina": 5,
+                "texto": """
+                Comprovante de pagamento - DARF
+                Numero do documento: 07.16.26258.5820607-7
+                valor total: R$ 335.283,43
+                data do pagamento: 18/09/2026
+                """,
+            },
+        ]
+
+        dados = validar_guias_comprovantes(paginas, "08/2026")
+
+        self.assertEqual(dados["consolidacao"]["qtd_guias"], 2)
+        self.assertEqual(dados["consolidacao"]["qtd_comprovantes"], 2)
+        self.assertEqual(dados["valor_guia"], 361419.22)
+        self.assertEqual(dados["valor_comprovante"], 361419.22)
+        self.assertEqual(dados["consolidacao"]["guias_sem_comprovante"], [])
 
     @patch("validators.inss.validator.extrair_texto_inss")
     @patch("validators.inss.validator.validar_dctfweb")

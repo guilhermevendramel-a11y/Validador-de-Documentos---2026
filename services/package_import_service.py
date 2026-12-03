@@ -57,8 +57,8 @@ def _classificar(caminho_relativo, caminho_absoluto, grupos):
     texto = _normalizar(caminho_relativo)
     arquivo = _normalizar(os.path.basename(caminho_relativo))
 
-    if "CARTAO PONTO" in texto or "CARTÃO PONTO" in texto:
-        grupos["cartao_ponto"]["file"] = caminho_absoluto
+    if "CARTAO PONTO" in texto or "CARTOES PONTO" in texto:
+        grupos["cartao_ponto"].setdefault("files", []).append(caminho_absoluto)
         return
 
     if "FOLHA DE PAGAMENTO" in texto:
@@ -80,7 +80,16 @@ def _classificar(caminho_relativo, caminho_absoluto, grupos):
         return
 
     if "FGTS" in texto:
-        if "DIGITAL" in arquivo:
+        marcadores_relatorio = (
+            "DIGITAL",
+            "RELACAO",
+            "TRABALHADOR",
+            "CATEGORIA",
+            "ESTABELECIMENTO",
+            "TIPOS DE VALOR",
+            "TOMADOR",
+        )
+        if any(marcador in texto or marcador in arquivo for marcador in marcadores_relatorio):
             grupos["fgts"]["relatorio_fgts"] = caminho_absoluto
         elif "GUIA" in arquivo or "COMPROVANTE" in arquivo:
             grupos["fgts"]["guia_fgts"] = caminho_absoluto
@@ -116,7 +125,9 @@ def _resumo_grupos(grupos):
         return [item for item in lista if item]
 
     return {
-        "cartao_ponto": _somente_validos([_nome(grupos["cartao_ponto"].get("file"))]),
+        "cartao_ponto": _somente_validos([
+            _nome(p) for p in grupos["cartao_ponto"].get("files", [])
+        ]),
         "folha_pagamento": _somente_validos([_nome(grupos["folha_pagamento"].get("file"))]),
         "holerite": _somente_validos([
             *[_nome(p) for p in grupos["holerite"].get("holerites", [])],
@@ -183,7 +194,7 @@ def _resultado_item(nome, status, mensagem, resultado=None):
 
 def _grupos_vazios():
     return {
-        "cartao_ponto": {},
+        "cartao_ponto": {"files": []},
         "folha_pagamento": {},
         "holerite": {"holerites": [], "comprovantes": []},
         "inss": {},
@@ -236,14 +247,23 @@ def _classificar_lista_arquivos(caminhos, grupos):
 def _executar_validacoes(grupos, competencia):
     validacoes = []
 
-    if grupos["cartao_ponto"].get("file"):
-        from services.cartao_ponto_service import processar_cartao_ponto
+    cartoes_ponto = grupos["cartao_ponto"].get("files", [])
+    if cartoes_ponto:
+        from services.cartao_ponto_service import processar_cartao_ponto, processar_cartao_ponto_multiplos
+
+        if len(cartoes_ponto) == 1:
+            resultado_cartao = processar_cartao_ponto(cartoes_ponto[0], competencia, usar_ia=False, usar_htr=True)
+        else:
+            resultado_cartao = processar_cartao_ponto_multiplos(
+                cartoes_ponto,
+                competencia_esperada=competencia,
+            )
 
         validacoes.append(_resultado_item(
             "Cartao Ponto",
             "Processado",
-            "Arquivo classificado e validado",
-            processar_cartao_ponto(grupos["cartao_ponto"]["file"], competencia),
+            f"{len(cartoes_ponto)} arquivo(s) classificado(s) e validado(s)",
+            resultado_cartao,
         ))
 
     if grupos["folha_pagamento"].get("file"):

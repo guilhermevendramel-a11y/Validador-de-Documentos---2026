@@ -1,8 +1,8 @@
 import "./globals.css";
 
 export const metadata = {
-  title: "MSE Engenharia - Validador Gestao Documental",
-  description: "Validador local de gestao documental com Next.js",
+  title: "MSE Engenharia - Validador de Gestão Documental",
+  description: "Central MSE para validação de documentos de gestão documental.",
 };
 
 export default function RootLayout({ children }) {

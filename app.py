@@ -28,7 +28,7 @@ from validators.vale_transporte.validator import VTValidator
 # =========================
 # SERVICES
 # =========================
-from services.cartao_ponto_service import processar_cartao_ponto
+from services.cartao_ponto_service import processar_cartao_ponto, processar_cartao_ponto_multiplos
 from services.holerite_service import processar_holerite_comprovante
 from services.inss_service import processar_inss
 from services.folha_service import processar_folha_pagamento
@@ -85,7 +85,7 @@ def validar_prazo_pagamento(data):
 def salvar_arquivo_temporario(arquivo):
     temp_dir = tempfile.gettempdir()
     nome_seguro = secure_filename(arquivo.filename)
-    caminho = os.path.join(temp_dir, nome_seguro)
+    caminho = os.path.join(temp_dir, f"{uuid.uuid4().hex}_{nome_seguro}")
     arquivo.save(caminho)
     return caminho
 
@@ -196,9 +196,9 @@ def validar_cartao_ponto():
 
     print("\n🚀 ===== NOVA REQUISIÇÃO CARTÃO PONTO =====")
 
-    arquivo = request.files.get("file")
+    arquivos = [arquivo for arquivo in request.files.getlist("file") if arquivo and arquivo.filename]
 
-    if not arquivo:
+    if not arquivos:
         return jsonify({
             "status": "Erro",
             "mensagem": "Arquivo não enviado"
@@ -211,11 +211,11 @@ def validar_cartao_ponto():
     if competencia_esperada:
         competencia_esperada = competencia_esperada.strip()
 
-    caminho = None  # 🔥 IMPORTANTE
+    caminhos = []
 
     try:
-        caminho = salvar_arquivo_temporario(arquivo)
-        print("📁 Arquivo salvo em:", caminho)
+        caminhos = [salvar_arquivo_temporario(arquivo) for arquivo in arquivos]
+        print("📁 Arquivos salvos em:", caminhos)
 
     except Exception as e:
         print("❌ Erro ao salvar arquivo:")
@@ -228,10 +228,28 @@ def validar_cartao_ponto():
 
     try:
 
-        resultado = processar_cartao_ponto(
-            caminho,
-            competencia_esperada=competencia_esperada
-        )
+        nomes_brutos = request.form.get("nomes_colaboradores", "")
+        nomes = []
+        if nomes_brutos:
+            try:
+                import json
+                carregados = json.loads(nomes_brutos)
+                if isinstance(carregados, list):
+                    nomes = [str(nome or "").strip() for nome in carregados]
+            except (TypeError, ValueError, json.JSONDecodeError):
+                nomes = []
+
+        if len(caminhos) == 1 and not nomes:
+            resultado = processar_cartao_ponto(
+                caminhos[0],
+                competencia_esperada=competencia_esperada
+            )
+        else:
+            resultado = processar_cartao_ponto_multiplos(
+                caminhos,
+                competencia_esperada=competencia_esperada,
+                nomes_por_arquivo=nomes or None,
+            )
 
         print("📊 RESULTADO SERVICE:")
         print(resultado)
@@ -253,9 +271,11 @@ def validar_cartao_ponto():
 
     finally:
         try:
-            if caminho and os.path.exists(caminho):
-                os.remove(caminho)
-                print("🧹 Arquivo temporário removido")
+            for caminho in caminhos:
+                if caminho and os.path.exists(caminho):
+                    os.remove(caminho)
+            if caminhos:
+                print("🧹 Arquivos temporários removidos")
         except Exception as e:
             print("⚠️ Erro ao remover arquivo:", e)
             
@@ -292,18 +312,40 @@ def validar_fgts():
 # =========================
 @app.route("/validar_inss", methods=["POST"])
 def validar_inss():
-    guia = request.files.get("guia_inss")
-    dctf = request.files.get("dctfweb")
+    guias = [arquivo for arquivo in request.files.getlist("guia_inss") if arquivo and arquivo.filename]
+    dctfs = [arquivo for arquivo in request.files.getlist("dctfweb") if arquivo and arquivo.filename]
     competencia_esperada = request.form.get("competencia")
 
-    if not guia or not dctf:
+    if not guias or not dctfs:
         return jsonify({"status": "Erro", "mensagem": "Arquivos insuficientes"}), 400
 
-    if not guia.filename or not dctf.filename:
-        return jsonify({"status": "Erro", "mensagem": "Arquivos inválidos"}), 400
+    caminhos = []
 
-    c_guia = salvar_arquivo_temporario(guia)
-    c_dctf = salvar_arquivo_temporario(dctf)
+    def salvar_e_unificar(arquivos, nome):
+        import fitz
+
+        partes = [salvar_arquivo_temporario(arquivo) for arquivo in arquivos]
+        caminhos.extend(partes)
+        if len(partes) == 1:
+            return partes[0]
+
+        destino = os.path.join(tempfile.gettempdir(), f"inss_{nome}_{uuid.uuid4().hex}.pdf")
+        consolidado = fitz.open()
+        try:
+            for parte in partes:
+                origem = fitz.open(parte)
+                try:
+                    consolidado.insert_pdf(origem)
+                finally:
+                    origem.close()
+            consolidado.save(destino)
+        finally:
+            consolidado.close()
+        caminhos.append(destino)
+        return destino
+
+    c_guia = salvar_e_unificar(guias, "guias")
+    c_dctf = salvar_e_unificar(dctfs, "dctf")
 
     try:
         resultado = processar_inss(
@@ -315,7 +357,7 @@ def validar_inss():
         return jsonify(formatar_resposta_universal(resultado))
 
     finally:
-        for c in [c_guia, c_dctf]:
+        for c in caminhos:
             if os.path.exists(c):
                 os.remove(c)
 

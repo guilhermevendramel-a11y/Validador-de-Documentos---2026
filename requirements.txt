@@ -1,8 +1,6 @@
 flask
 werkzeug
 pytesseract
-opencv-python==4.10.0.84
-opencv-python-headless==4.11.0.86
 opencv-contrib-python==4.10.0.84
 numpy==1.26.4
 Pillow==10.4.0
@@ -24,6 +22,11 @@ tifffile<2026
 torch==2.12.0
 torchvision==0.27.0
 surya-ocr==0.17.1
+transformers==4.48.3
+huggingface_hub==0.34.4
+safetensors==0.6.2
+accelerate==1.10.1
+sentencepiece==0.2.1
 
 # PaddleOCR local para imagens escaneadas/fotos
 paddleocr==3.5.0

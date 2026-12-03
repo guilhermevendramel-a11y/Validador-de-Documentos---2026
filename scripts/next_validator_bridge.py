@@ -247,16 +247,67 @@ def formatar_resposta_universal(resultado, endpoint=None):
     return resultado
 
 
+def _lista_arquivos(valor):
+    if isinstance(valor, (list, tuple, set)):
+        return [str(item) for item in valor if item]
+    return [str(valor)] if valor else []
+
+
+def _unificar_arquivos(valor, nome):
+    """Combina vários PDFs selecionados em um documento temporário único."""
+    caminhos = _lista_arquivos(valor)
+    if len(caminhos) <= 1:
+        return caminhos[0] if caminhos else None
+
+    import fitz
+
+    destino = os.path.join(os.path.dirname(caminhos[0]), f"__unificado_{nome}.pdf")
+    documento = fitz.open()
+    try:
+        for caminho in caminhos:
+            origem = fitz.open(caminho)
+            try:
+                documento.insert_pdf(origem)
+            finally:
+                origem.close()
+        documento.save(destino)
+    finally:
+        documento.close()
+    return destino
+
+
+def _nomes_colaboradores_informados(fields):
+    bruto = (fields or {}).get("nomes_colaboradores")
+    if not bruto:
+        return []
+    try:
+        nomes = json.loads(bruto) if isinstance(bruto, str) else bruto
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(nomes, list):
+        return []
+    return [str(nome or "").strip() for nome in nomes]
+
+
 def validar(payload):
     endpoint = payload.get("endpoint")
     fields = payload.get("fields") or {}
     files = payload.get("files") or {}
 
     if endpoint == "cartao_ponto":
-        from services.cartao_ponto_service import processar_cartao_ponto
+        from services.cartao_ponto_service import processar_cartao_ponto, processar_cartao_ponto_multiplos
+
+        nomes_informados = _nomes_colaboradores_informados(fields)
+        arquivos = _lista_arquivos(files.get("file"))
+        if nomes_informados:
+            return processar_cartao_ponto_multiplos(
+                arquivos,
+                competencia_esperada=fields.get("competencia"),
+                nomes_por_arquivo=nomes_informados,
+            )
 
         return processar_cartao_ponto(
-            files.get("file"),
+            _unificar_arquivos(arquivos, "cartao_ponto"),
             competencia_esperada=fields.get("competencia"),
         )
 
@@ -264,8 +315,8 @@ def validar(payload):
         from validators.fgts import FGTSValidator
 
         return FGTSValidator().analisar(
-            files.get("relatorio_fgts"),
-            files.get("guia_fgts"),
+            _unificar_arquivos(files.get("fgts_digital") or files.get("relatorio_fgts"), "fgts_digital"),
+            _unificar_arquivos(files.get("guia_fgts"), "guia_fgts"),
             fields.get("competencia"),
             fields.get("tomador"),
         )
@@ -274,8 +325,8 @@ def validar(payload):
         from services.inss_service import processar_inss
 
         return processar_inss(
-            files.get("guia_inss"),
-            files.get("dctfweb"),
+            _unificar_arquivos(files.get("guia_inss"), "guia_inss"),
+            _unificar_arquivos(files.get("dctfweb"), "dctfweb"),
             fields.get("competencia"),
         )
 
@@ -283,7 +334,7 @@ def validar(payload):
         from services.folha_service import processar_folha_pagamento
 
         return processar_folha_pagamento(
-            files.get("file"),
+            _unificar_arquivos(files.get("file"), "folha"),
             fields.get("competencia"),
         )
 
@@ -305,7 +356,7 @@ def validar(payload):
         from validators.rescisao.validator import RescisaoValidator
 
         return RescisaoValidator().analisar(
-            files.get("kit_unico"),
+            _unificar_arquivos(files.get("kit_unico"), "kit_rescisao"),
             fields.get("nome_colaborador", ""),
         )
 
@@ -322,7 +373,7 @@ def validar(payload):
         from validators.certidoes.validator import CNDValidator
 
         return CNDValidator().analisar(
-            [files.get("cnd_inss")] if files.get("cnd_inss") else [],
+            _lista_arquivos(files.get("cnd_inss")),
             fields.get("cnpj_esperado", ""),
             fields.get("competencia"),
             {"CND INSS / CND Federal"},
@@ -332,7 +383,7 @@ def validar(payload):
         from validators.certidoes.validator import CNDValidator
 
         return CNDValidator().analisar(
-            [files.get("cndt")] if files.get("cndt") else [],
+            _lista_arquivos(files.get("cndt")),
             fields.get("cnpj_esperado", ""),
             fields.get("competencia"),
             {"CNDT"},
@@ -342,7 +393,7 @@ def validar(payload):
         from validators.certidoes.validator import CNDValidator
 
         return CNDValidator().analisar(
-            [files.get("crf_fgts")] if files.get("crf_fgts") else [],
+            _lista_arquivos(files.get("crf_fgts")),
             fields.get("cnpj_esperado", ""),
             fields.get("competencia"),
             {"CRF FGTS"},

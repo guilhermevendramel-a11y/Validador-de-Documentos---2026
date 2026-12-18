@@ -448,6 +448,8 @@ function FgtsResult({ result }) {
   }
 
   const valorFgts = result.valor_fgts_digital ?? result.valor_a_pagar;
+  const conferenciaColaboradores = result?.conferencia_colaboradores;
+  const nomesEncontrados = new Set(conferenciaColaboradores?.encontrados || []);
 
   return (
     <>
@@ -474,6 +476,47 @@ function FgtsResult({ result }) {
         </div>
         <div><strong>Data Pagamento:</strong> {result.data_pagamento || "-"}</div>
       </div>
+
+      {conferenciaColaboradores?.ativo && (
+        <section className="fgts-conferencia" aria-labelledby="fgts-conferencia-title">
+          <div className="fgts-section-heading">
+            <h3 className="fgts-section-title" id="fgts-conferencia-title">Conferência de colaboradores</h3>
+            <span className={`fgts-conferencia-status ${conferenciaColaboradores.ok ? "is-ok" : "is-fail"}`}>
+              {conferenciaColaboradores.ok ? "Conferência aprovada" : "Divergências encontradas"}
+            </span>
+          </div>
+          <p className="fgts-conferencia-note">{conferenciaColaboradores.devolutiva}</p>
+          <div className="fgts-conferencia-meta">
+            Competência portal: {conferenciaColaboradores.competencia_portal || "-"} · FGTS Digital: {conferenciaColaboradores.competencia_fgts || "-"}
+          </div>
+          <div className="table-wrap">
+            <table className="tabela-fgts">
+              <thead>
+                <tr>
+                  <th>Colaborador</th>
+                  <th>Conferência</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(conferenciaColaboradores.cadastrados || []).map((nome) => (
+                  <tr key={`portal-${nome}`}>
+                    <td>{nome}</td>
+                    <td className={nomesEncontrados.has(nome) ? "cell-ok" : "cell-fail"}>
+                      {nomesEncontrados.has(nome) ? "Encontrado no FGTS Digital" : "Não encontrado no FGTS Digital"}
+                    </td>
+                  </tr>
+                ))}
+                {(conferenciaColaboradores.nao_cadastrados || []).map((nome) => (
+                  <tr key={`fgts-${nome}`}>
+                    <td>{nome}</td>
+                    <td className="cell-fail">Não cadastrado no portal</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       <h3 className="fgts-section-title">Verificação das relações</h3>
       <div className="fgts-check-grid">

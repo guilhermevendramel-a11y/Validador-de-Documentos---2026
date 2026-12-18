@@ -167,6 +167,33 @@ def montar_data_table(resultado, endpoint=None):
             "rows": linhas,
         })
 
+    conferencia_colaboradores = resultado.get("conferencia_colaboradores")
+    if isinstance(conferencia_colaboradores, dict) and conferencia_colaboradores.get("ativo"):
+        cadastrados = conferencia_colaboradores.get("cadastrados") or []
+        encontrados = set(conferencia_colaboradores.get("encontrados") or [])
+        conferencia_rows = []
+        for nome in cadastrados:
+            conferencia_rows.append({
+                "nome": nome,
+                "origem": "Cadastro do portal",
+                "status": "Encontrado no FGTS Digital" if nome in encontrados else "Não encontrado no FGTS Digital",
+            })
+        conferencia_rows.extend(
+            {
+                "nome": nome,
+                "origem": "FGTS Digital",
+                "status": "Não cadastrado no portal",
+            }
+            for nome in (conferencia_colaboradores.get("nao_cadastrados") or [])
+        )
+        tabelas.append({
+            "titulo": "Conferência de colaboradores FGTS Digital",
+            "columns": ["nome", "origem", "status"],
+            "rows": conferencia_rows,
+            "devolutiva": conferencia_colaboradores.get("devolutiva") or "",
+            "competencia": conferencia_colaboradores.get("competencia_portal") or conferencia_colaboradores.get("competencia_fgts") or "",
+        })
+
     if endpoint == "vt":
         detalhes_vt = resultado.get("colaboradores_detalhados")
         if isinstance(detalhes_vt, list) and detalhes_vt:
@@ -289,6 +316,22 @@ def _nomes_colaboradores_informados(fields):
     return [str(nome or "").strip() for nome in nomes]
 
 
+def _colaboradores_portal_informados(fields):
+    for chave in ("colaboradores_cadastrados", "colaboradores_portal", "nomes_colaboradores"):
+        bruto = (fields or {}).get(chave)
+        if not bruto:
+            continue
+        try:
+            colaboradores = json.loads(bruto) if isinstance(bruto, str) else bruto
+        except (TypeError, ValueError, json.JSONDecodeError):
+            colaboradores = [nome.strip() for nome in str(bruto).replace(";", "\n").splitlines() if nome.strip()]
+        if isinstance(colaboradores, list):
+            return colaboradores
+        if isinstance(colaboradores, dict):
+            return colaboradores.get("colaboradores") or colaboradores.get("nomes") or []
+    return []
+
+
 def validar(payload):
     endpoint = payload.get("endpoint")
     fields = payload.get("fields") or {}
@@ -314,11 +357,14 @@ def validar(payload):
     if endpoint == "fgts":
         from validators.fgts import FGTSValidator
 
+        colaboradores_portal = _colaboradores_portal_informados(fields)
         return FGTSValidator().analisar(
             _unificar_arquivos(files.get("fgts_digital") or files.get("relatorio_fgts"), "fgts_digital"),
             _unificar_arquivos(files.get("guia_fgts"), "guia_fgts"),
             fields.get("competencia"),
             fields.get("tomador"),
+            colaboradores_portal=colaboradores_portal,
+            competencia_portal=fields.get("competencia_portal") or fields.get("competencia"),
         )
 
     if endpoint == "inss":

@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from validators.fgts.rules import validar_fgts
 from validators.fgts.secoes import detectar_secoes, validar_secoes
-from validators.fgts.validator import FGTSValidator
+from validators.fgts.validator import FGTSValidator, conferir_colaboradores_fgts
 
 
 class TestFGTSSimulado(unittest.TestCase):
@@ -97,6 +97,33 @@ class TestFGTSSimulado(unittest.TestCase):
         self.assertEqual(resultado["status"], "Parcial")
         self.assertTrue(any("Tomadores de Serviço" in aviso for aviso in resultado["avisos"]))
         self.assertFalse(any("Tomador" in erro for erro in resultado["erros"]))
+
+    def test_conferencia_colaboradores_por_nome_e_competencia(self):
+        resultado = conferir_colaboradores_fgts(
+            [{"nome": "João da Silva"}, {"nome": "Maria Souza"}],
+            ["JOAO DA SILVA", "Pedro Santos"],
+            competencia_fgts="08/2026",
+            competencia_portal="08/2026",
+        )
+
+        self.assertTrue(resultado["ativo"])
+        self.assertFalse(resultado["ok"])
+        self.assertEqual(resultado["encontrados"], ["JOAO DA SILVA"])
+        self.assertEqual(resultado["nao_encontrados"], ["Pedro Santos"])
+        self.assertEqual(resultado["nao_cadastrados"], ["Maria Souza"])
+        self.assertTrue(resultado["competencia_ok"])
+
+    def test_conferencia_colaboradores_reprova_competencia_divergente(self):
+        resultado = conferir_colaboradores_fgts(
+            ["João da Silva"],
+            ["JOAO DA SILVA"],
+            competencia_fgts="08/2026",
+            competencia_portal="09/2026",
+        )
+
+        self.assertFalse(resultado["ok"])
+        self.assertFalse(resultado["competencia_ok"])
+        self.assertIn("competência divergente", resultado["devolutiva"])
 
     @patch("validators.fgts.validator.extrair_colaboradores_fgts_digital", return_value=[{"nome": "JOAO"}])
     @patch(

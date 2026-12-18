@@ -1,4 +1,5 @@
 import re
+import unicodedata
 
 from validators.fgts.guia.parser import extrair_resumo_guia_comprovante
 from validators.fgts.relatorio.parser import extrair_colaboradores_fgts_digital, extrair_resumo_fgts_digital
@@ -6,6 +7,94 @@ from validators.fgts.secoes import detectar_secoes, validar_secoes
 from utils.gemini.fgts import extrair_fgts
 from utils.ocr import extrair_documento_inteligente
 from utils.ocr.ocr_fgts import extrair_texto_fgts
+
+
+def _normalizar_nome_conferencia(nome):
+    texto = unicodedata.normalize("NFKD", str(nome or ""))
+    texto = "".join(caracter for caracter in texto if not unicodedata.combining(caracter))
+    texto = re.sub(r"[^A-Za-z0-9]+", " ", texto).upper()
+    return " ".join(texto.split())
+
+
+def _nome_item(item):
+    if isinstance(item, dict):
+        return str(item.get("nome") or item.get("colaborador") or "").strip()
+    return str(item or "").strip()
+
+
+def _nomes_unicos(itens):
+    resultado = []
+    vistos = set()
+    for item in itens or []:
+        nome = _nome_item(item)
+        chave = _normalizar_nome_conferencia(nome)
+        if not chave or chave in vistos:
+            continue
+        vistos.add(chave)
+        resultado.append({"nome": nome, "chave": chave})
+    return resultado
+
+
+def conferir_colaboradores_fgts(colaboradores_fgts, colaboradores_portal, competencia_fgts=None, competencia_portal=None):
+    """Compara nomes do FGTS Digital com o cadastro do portal na competência."""
+    cadastrados = _nomes_unicos(colaboradores_portal)
+    extraidos = _nomes_unicos(colaboradores_fgts)
+
+    if not cadastrados:
+        return {
+            "ativo": False,
+            "ok": None,
+            "competencia_fgts": competencia_fgts or "",
+            "competencia_portal": competencia_portal or "",
+            "competencia_ok": None,
+            "cadastrados": [],
+            "extraidos": [item["nome"] for item in extraidos],
+            "encontrados": [],
+            "nao_encontrados": [],
+            "nao_cadastrados": [],
+            "devolutiva": "Conferência de colaboradores não executada: o portal não enviou cadastro para esta competência.",
+        }
+
+    mapa_extraidos = {item["chave"]: item["nome"] for item in extraidos}
+    mapa_cadastrados = {item["chave"]: item["nome"] for item in cadastrados}
+    encontrados = [item["nome"] for item in cadastrados if item["chave"] in mapa_extraidos]
+    nao_encontrados = [item["nome"] for item in cadastrados if item["chave"] not in mapa_extraidos]
+    nao_cadastrados = [item["nome"] for item in extraidos if item["chave"] not in mapa_cadastrados]
+
+    competencia_ok = True
+    if competencia_portal:
+        competencia_ok = bool(competencia_fgts) and str(competencia_fgts).strip() == str(competencia_portal).strip()
+
+    ok = competencia_ok and not nao_encontrados and not nao_cadastrados
+    partes = []
+    if not competencia_ok:
+        partes.append(
+            f"competência divergente (portal: {competencia_portal or '-'}; FGTS Digital: {competencia_fgts or '-'})"
+        )
+    if nao_encontrados:
+        partes.append(f"{len(nao_encontrados)} colaborador(es) cadastrado(s) não localizado(s) no FGTS Digital")
+    if nao_cadastrados:
+        partes.append(f"{len(nao_cadastrados)} colaborador(es) do FGTS Digital não cadastrado(s) no portal")
+
+    devolutiva = (
+        "Conferência concluída: todos os colaboradores do portal foram encontrados no FGTS Digital."
+        if ok
+        else "Conferência com divergências: " + "; ".join(partes) + "."
+    )
+
+    return {
+        "ativo": True,
+        "ok": ok,
+        "competencia_fgts": competencia_fgts or "",
+        "competencia_portal": competencia_portal or "",
+        "competencia_ok": competencia_ok,
+        "cadastrados": [item["nome"] for item in cadastrados],
+        "extraidos": [item["nome"] for item in extraidos],
+        "encontrados": encontrados,
+        "nao_encontrados": nao_encontrados,
+        "nao_cadastrados": nao_cadastrados,
+        "devolutiva": devolutiva,
+    }
 
 
 class FGTSValidator:
@@ -41,7 +130,15 @@ class FGTSValidator:
 
         return resultado
 
-    def analisar(self, relatorio_pdf, guia_pdf, competencia_esperada, tomador_alvo=None):
+    def analisar(
+        self,
+        relatorio_pdf,
+        guia_pdf,
+        competencia_esperada,
+        tomador_alvo=None,
+        colaboradores_portal=None,
+        competencia_portal=None,
+    ):
         print("\n================= FGTS VALIDATOR =================")
 
         print("[FGTS] Lendo GUIA...")
@@ -144,6 +241,20 @@ class FGTSValidator:
         trabalhadores_exibicao = extrair_colaboradores_fgts_digital(texto_rel, tomador_alvo)
         if not trabalhadores_exibicao:
             trabalhadores_exibicao = self._extrair_trabalhadores_para_exibicao(dados_ia_rel, tomador_alvo)
+
+        trabalhadores_fgts_conferencia = extrair_colaboradores_fgts_digital(texto_rel)
+        if not trabalhadores_fgts_conferencia:
+            trabalhadores_fgts_conferencia = self._extrair_trabalhadores_para_exibicao(dados_ia_rel)
+
+        conferencia_colaboradores = conferir_colaboradores_fgts(
+            trabalhadores_fgts_conferencia,
+            colaboradores_portal,
+            competencia_fgts=competencia_doc,
+            competencia_portal=competencia_portal or competencia_esperada,
+        )
+        if conferencia_colaboradores["ativo"] and not conferencia_colaboradores["ok"]:
+            erros.append(conferencia_colaboradores["devolutiva"])
+
         linhas = self._montar_linhas_dashboard(erros, avisos, texto_rel)
 
         if erros:
@@ -190,6 +301,7 @@ class FGTSValidator:
             },
             "trabalhadores": trabalhadores_exibicao,
             "colaboradores": trabalhadores_exibicao,
+            "conferencia_colaboradores": conferencia_colaboradores,
             "linhas": linhas,
             "erros": erros,
             "avisos": avisos,

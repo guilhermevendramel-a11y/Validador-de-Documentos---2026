@@ -149,6 +149,12 @@ tbody tr:hover { background: #fbfcfd; }
 .fgts-check.is-ok .fgts-check-status { color: var(--green); }
 .fgts-check.is-pending .fgts-check-status { color: var(--amber); }
 .fgts-check strong { color: var(--ink); font-size: 13px; line-height: 1.3; }
+.fgts-conferencia { margin-top: 10px; }
+.fgts-conferencia-status { align-self: center; color: var(--mut); font-family: "IBM Plex Mono", monospace; font-size: 10px; }
+.fgts-conferencia-status.is-ok { color: var(--green); }
+.fgts-conferencia-status.is-fail { color: var(--red); }
+.fgts-conferencia-note { color: var(--ink); font-size: 12px; line-height: 1.5; margin: 10px 0 4px; }
+.fgts-conferencia-meta { color: var(--mut); font-family: "IBM Plex Mono", monospace; font-size: 10px; margin: 0 0 8px; }
 .fgts-page-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .fgts-page-btn { background: #fff; border: 1px solid #c9d5ee; border-radius: 7px; color: var(--blue); cursor: pointer; font-family: "IBM Plex Mono", monospace; font-size: 10px; padding: 6px 8px; }
 .fgts-page-btn:hover { background: #f4f7ff; border-color: #9cb3ec; }
